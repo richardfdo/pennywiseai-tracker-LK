@@ -6,11 +6,15 @@ import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.annotation.StringRes
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
+import com.pennywiseai.tracker.R
 import com.pennywiseai.tracker.data.manager.SmsTransactionProcessor
 import com.pennywiseai.tracker.data.manager.SmsTransactionProcessor.Outcome
 import com.pennywiseai.tracker.data.manager.SmsTransactionProcessor.ProcessingResult
+import com.pennywiseai.tracker.data.statement.PdfParserFactory
+import com.pennywiseai.tracker.data.statement.PdfStatementParser
 import com.pennywiseai.tracker.data.statement.PdfTextExtractor
 import com.pennywiseai.tracker.di.ApplicationScope
 import dagger.hilt.android.AndroidEntryPoint
@@ -34,11 +38,12 @@ import javax.inject.Inject
  * handed to the app-lifetime [appScope] so it survives [finish], mirroring
  * `QuickCategoryPickerActivity`.
  *
- * NOTE: the whole shared payload is processed as ONE message, so a multi-row
- * bank-statement PDF yields at most one transaction here. Full statement import
- * (many rows, dedicated parsers) remains the job of the existing Settings →
- * Import Statement flow; this share target is for single receipts / bills /
- * alert texts.
+ * Shared PDFs are probed against the dedicated statement parsers
+ * ([PdfParserFactory]) first: a recognized statement is parsed into ALL of its
+ * rows and each row is saved through the same unified pipeline
+ * ([SmsTransactionProcessor.saveParsedTransaction] — redaction, confidence
+ * guard, duplicate detection). Unrecognized PDFs and shared text fall back to
+ * single-message processing (a receipt / bill / alert).
  */
 @AndroidEntryPoint
 class IngestionActivity : ComponentActivity() {
@@ -64,7 +69,7 @@ class IngestionActivity : ComponentActivity() {
             MIME_TEXT -> {
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
                 if (text.isNullOrBlank()) {
-                    toastAndFinish(MSG_EMPTY)
+                    toastAndFinish(R.string.ingestion_share_empty)
                 } else {
                     processAndFinish(text)
                 }
@@ -75,13 +80,13 @@ class IngestionActivity : ComponentActivity() {
                     intent, Intent.EXTRA_STREAM, Uri::class.java
                 )
                 if (uri == null) {
-                    toastAndFinish(MSG_EMPTY)
+                    toastAndFinish(R.string.ingestion_share_empty)
                 } else {
                     extractPdfThenFinish(uri)
                 }
             }
 
-            else -> toastAndFinish(MSG_UNSUPPORTED)
+            else -> toastAndFinish(R.string.ingestion_share_unsupported)
         }
     }
 
@@ -97,15 +102,62 @@ class IngestionActivity : ComponentActivity() {
                 withContext(Dispatchers.IO) { PdfTextExtractor.extractText(this@IngestionActivity, uri) }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to extract shared PDF: ${e.message}", e)
-                toastAndFinish(MSG_PDF_ERROR)
+                toastAndFinish(R.string.ingestion_share_read_error)
                 return@launch
             }
             if (text.isBlank()) {
-                toastAndFinish(MSG_EMPTY)
+                toastAndFinish(R.string.ingestion_share_empty)
+                return@launch
+            }
+            // Recognized bank statement → multi-row import; anything else is
+            // treated as a single receipt/bill.
+            val statementParser = PdfParserFactory.getParser(text)
+            if (statementParser != null) {
+                processStatementAndFinish(statementParser, text)
             } else {
                 processAndFinish(text)
             }
         }
+    }
+
+    /**
+     * Multi-row path: parse the statement with its dedicated parser and save
+     * every row through the unified pipeline, so shared statements match the
+     * capability of the Settings → Import Statement flow while inheriting the
+     * privacy redaction + confidence routing of the SMS path.
+     */
+    private fun processStatementAndFinish(parser: PdfStatementParser, text: String) {
+        val ctx = applicationContext
+        appScope.launch {
+            val message = try {
+                val rows = parser.parse(text)
+                if (rows.isEmpty()) {
+                    ctx.getString(R.string.ingestion_statement_none)
+                } else {
+                    val outcomes = rows.map { row ->
+                        processor.saveParsedTransaction(row, row.smsBody).outcome
+                    }
+                    val summary = summarizeStatementOutcomes(outcomes)
+                    when {
+                        summary.imported > 0 && summary.alreadyExisted > 0 ->
+                            ctx.getString(
+                                R.string.ingestion_statement_imported_with_skips,
+                                summary.imported, summary.alreadyExisted
+                            )
+                        summary.imported > 0 ->
+                            ctx.getString(R.string.ingestion_statement_imported, summary.imported)
+                        else -> ctx.getString(R.string.ingestion_statement_none)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to import shared statement: ${e.message}", e)
+                ctx.getString(R.string.ingestion_share_read_error)
+            }
+            withContext(Dispatchers.Main) {
+                Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
+            }
+        }
+        finish()
     }
 
     private fun processAndFinish(body: String) {
@@ -119,16 +171,17 @@ class IngestionActivity : ComponentActivity() {
                 Log.e(TAG, "Failed to process shared payload: ${e.message}", e)
                 null
             }
-            val message = if (result != null) resultToMessage(result) else MSG_PDF_ERROR
+            val messageRes =
+                if (result != null) resultToMessage(result) else R.string.ingestion_share_read_error
             withContext(Dispatchers.Main) {
-                Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
+                Toast.makeText(ctx, ctx.getString(messageRes), Toast.LENGTH_LONG).show()
             }
         }
         finish()
     }
 
-    private fun toastAndFinish(message: String) {
-        Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+    private fun toastAndFinish(@StringRes messageRes: Int) {
+        Toast.makeText(applicationContext, getString(messageRes), Toast.LENGTH_LONG).show()
         finish()
     }
 
@@ -141,23 +194,43 @@ class IngestionActivity : ComponentActivity() {
 
         private const val MIME_TEXT = "text/plain"
         private const val MIME_PDF = "application/pdf"
-
-        const val MSG_EMPTY = "Nothing to import from this share"
-        const val MSG_UNSUPPORTED = "PennyWise can't import this type"
-        const val MSG_PDF_ERROR = "Couldn't read the shared file"
     }
 }
 
 /**
- * Pure mapping from a [ProcessingResult] to a user-facing toast message. Kept
- * top-level and Android-free so it is exercised by JVM unit tests in CI.
+ * Pure mapping from a [ProcessingResult] to the string resource of the toast
+ * the user sees. Kept top-level and Android-free (resource IDs are plain ints)
+ * so it is exercised by JVM unit tests in CI. All strings live in
+ * res/values/strings.xml for the Crowdin localization pipeline.
  */
-internal fun resultToMessage(result: ProcessingResult): String = when {
-    result.success && result.outcome == Outcome.UPDATED_DUPLICATE -> "Transaction updated"
-    result.success -> "Transaction added"
-    result.outcome == Outcome.STORED_FOR_REVIEW -> "Saved for review — check Unrecognized SMS"
+@StringRes
+internal fun resultToMessage(result: ProcessingResult): Int = when {
+    result.success && result.outcome == Outcome.UPDATED_DUPLICATE -> R.string.ingestion_result_updated
+    result.success -> R.string.ingestion_result_added
+    result.outcome == Outcome.STORED_FOR_REVIEW -> R.string.ingestion_result_review
     result.outcome == Outcome.SKIPPED_DUPLICATE ||
-        result.outcome == Outcome.SKIPPED_EXISTING -> "Already added earlier"
-    result.outcome == Outcome.BLOCKED -> "Skipped by one of your rules"
-    else -> "No transaction found in the shared content"
+        result.outcome == Outcome.SKIPPED_EXISTING -> R.string.ingestion_result_duplicate
+    result.outcome == Outcome.BLOCKED -> R.string.ingestion_result_blocked
+    else -> R.string.ingestion_result_not_found
+}
+
+/** Aggregate result of a multi-row statement share. */
+internal data class StatementShareSummary(val imported: Int, val alreadyExisted: Int)
+
+/**
+ * Pure aggregation of per-row pipeline outcomes for the statement-share toast.
+ * Saved and richer-replacement rows count as imported; hash/potential
+ * duplicates count as already-existed; blocked/review/error rows are neither.
+ */
+internal fun summarizeStatementOutcomes(outcomes: List<Outcome>): StatementShareSummary {
+    var imported = 0
+    var alreadyExisted = 0
+    for (outcome in outcomes) {
+        when (outcome) {
+            Outcome.SAVED, Outcome.UPDATED_DUPLICATE -> imported++
+            Outcome.SKIPPED_DUPLICATE, Outcome.SKIPPED_EXISTING -> alreadyExisted++
+            else -> Unit
+        }
+    }
+    return StatementShareSummary(imported, alreadyExisted)
 }

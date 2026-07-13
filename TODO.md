@@ -14,3 +14,5 @@ Powered by Cashfree
 Refund initiated: Amt: Rs.34274.66 on HDFC Bank Credit Card 1111. To receive your Refund,please update your Bank details: TnC.
 
 - Great app but could you please give option to create custom date charts and make that custom date as default for every month? for eg : 25th of last month to 25th of current month. This would be good for anyone who uses credit cards and would like to track their monthly credit card expenses.
+
+- Security pass: migrate GmailTokenStore (data/email/) from plain DataStore to EncryptedSharedPreferences or an encrypted DataStore. The stored OAuth token is scoped to gmail.readonly only, which bounds the risk, but tokens should still be encrypted at rest.
