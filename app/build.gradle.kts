@@ -108,6 +108,10 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+            // The AppAuth redirect scheme must equal the FINAL applicationId
+            // (incl. the .debug suffix) so the Gmail OAuth redirect
+            // (built from BuildConfig.APPLICATION_ID) is caught on debug builds.
+            manifestPlaceholders["appAuthRedirectScheme"] = "com.pennywiseai.tracker.debug"
         }
         release {
             isMinifyEnabled = true
