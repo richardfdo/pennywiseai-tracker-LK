@@ -193,4 +193,27 @@ object BankParserFactory {
     fun isKnownBankSender(sender: String): Boolean {
         return parsers.any { it.canHandle(sender) }
     }
+
+    /**
+     * Like [parse], but when NO registered parser handles the sender, falls
+     * back to [GenericTransactionParser]. Registered parsers always win — the
+     * fallback never shadows a bank-specific parser, which is why it is not an
+     * entry in [parsers].
+     *
+     * @param ambiguousCurrencyDefault currency assigned to ambiguous "Rs"/"₨"
+     *        amounts — wire this to the user's base-currency setting.
+     */
+    fun parseWithFallback(
+        smsBody: String,
+        sender: String,
+        timestamp: Long,
+        ambiguousCurrencyDefault: String
+    ): ParsedTransaction? {
+        val matching = getParsers(sender)
+        if (matching.isNotEmpty()) {
+            return matching.firstNotNullOfOrNull { it.parse(smsBody, sender, timestamp) }
+        }
+        val generic = GenericTransactionParser(ambiguousCurrencyDefault)
+        return if (generic.canHandle(sender)) generic.parse(smsBody, sender, timestamp) else null
+    }
 }

@@ -4,21 +4,26 @@ import android.content.Context
 import android.util.Log
 import com.pennywiseai.parser.core.ParsedTransaction
 import com.pennywiseai.parser.core.bank.BankParserFactory
+import com.pennywiseai.parser.core.bank.GenericTransactionParser
 import com.pennywiseai.tracker.data.database.entity.AccountBalanceEntity
 import com.pennywiseai.tracker.data.database.entity.ProfileEntity
 import com.pennywiseai.tracker.data.database.entity.CardType
 import com.pennywiseai.tracker.data.database.entity.TransactionEntity
 import com.pennywiseai.tracker.data.database.entity.TransactionType
+import com.pennywiseai.tracker.data.database.entity.UnrecognizedSmsEntity
 import com.pennywiseai.tracker.data.mapper.toEntity
 import com.pennywiseai.tracker.data.mapper.toEntityType
 import com.pennywiseai.tracker.data.mapper.withRedactedSmsBody
+import com.pennywiseai.tracker.data.preferences.UserPreferencesRepository
 import com.pennywiseai.tracker.data.repository.AccountBalanceRepository
 import com.pennywiseai.tracker.data.repository.CardRepository
 import com.pennywiseai.tracker.data.repository.MerchantMappingRepository
 import com.pennywiseai.tracker.data.repository.SubscriptionRepository
 import com.pennywiseai.tracker.data.repository.TransactionRepository
+import com.pennywiseai.tracker.data.repository.UnrecognizedSmsRepository
 import com.pennywiseai.tracker.domain.repository.RuleRepository
 import com.pennywiseai.tracker.domain.service.RuleEngine
+import kotlinx.coroutines.flow.first
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDateTime
@@ -40,7 +45,9 @@ class SmsTransactionProcessor @Inject constructor(
     private val merchantMappingRepository: MerchantMappingRepository,
     private val subscriptionRepository: SubscriptionRepository,
     private val ruleRepository: RuleRepository,
-    private val ruleEngine: RuleEngine
+    private val ruleEngine: RuleEngine,
+    private val userPreferencesRepository: UserPreferencesRepository,
+    private val unrecognizedSmsRepository: UnrecognizedSmsRepository
 ) {
     companion object {
         private const val TAG = "SmsTransactionProcessor"
@@ -74,7 +81,7 @@ class SmsTransactionProcessor @Inject constructor(
             // that handles this sender and use the first whose content parses.
             val parsers = BankParserFactory.getParsers(sender)
             if (parsers.isEmpty()) {
-                return ProcessingResult(false, reason = "No parser found for sender: $sender")
+                return processWithGenericParser(sender, body, timestamp)
             }
 
             // Parse the SMS
@@ -91,6 +98,49 @@ class SmsTransactionProcessor @Inject constructor(
             Log.e(TAG, "Error processing SMS", e)
             return ProcessingResult(false, reason = e.message)
         }
+    }
+
+    /**
+     * Fallback for senders no registered parser handles. A confident generic
+     * parse (explicit currency marker) is saved like any other transaction;
+     * a financial-looking message that can't be parsed confidently is stored
+     * in the unrecognized-SMS review queue (mirroring the scan worker), so
+     * unsupported banks surface for reporting instead of vanishing.
+     */
+    private suspend fun processWithGenericParser(
+        sender: String,
+        body: String,
+        timestamp: Long
+    ): ProcessingResult {
+        val generic = GenericTransactionParser(
+            ambiguousCurrencyDefault = userPreferencesRepository.baseCurrency.first()
+        )
+        if (!generic.canHandle(sender)) {
+            return ProcessingResult(false, reason = "No parser found for sender: $sender")
+        }
+
+        generic.parse(body, sender, timestamp)?.let { parsed ->
+            Log.d(TAG, "Generic parser handled message from unknown sender: $sender")
+            return saveParsedTransaction(parsed, body)
+        }
+
+        // looksFinancial() already excludes OTP/verification bodies via
+        // SmsPrivacyFilter, so nothing secret reaches the review table.
+        if (generic.looksFinancial(body) && !unrecognizedSmsRepository.exists(sender, body)) {
+            unrecognizedSmsRepository.insert(
+                UnrecognizedSmsEntity(
+                    sender = sender,
+                    smsBody = body,
+                    receivedAt = LocalDateTime.ofInstant(
+                        Instant.ofEpochMilli(timestamp),
+                        ZoneId.systemDefault()
+                    )
+                )
+            )
+            return ProcessingResult(false, reason = "Stored unparsed financial SMS for review")
+        }
+
+        return ProcessingResult(false, reason = "No parser found for sender: $sender")
     }
 
     /**

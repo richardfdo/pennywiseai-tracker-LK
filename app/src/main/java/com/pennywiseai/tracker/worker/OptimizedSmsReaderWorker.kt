@@ -151,6 +151,12 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
      */
     private var ruleCache: Map<TransactionType, List<TransactionRule>> = emptyMap()
 
+    /**
+     * Catch-all for senders with no registered parser, configured with the
+     * user's base currency at scan start (resolves ambiguous "Rs" amounts).
+     */
+    private var genericParser: GenericTransactionParser? = null
+
     // ─── Extension: DRYs up repeated timestamp conversions ───────────────────
 
     private fun Long.toLocalDateTime(): LocalDateTime =
@@ -331,6 +337,9 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
                 ruleCache = TransactionType.entries.associateWith { type ->
                     ruleRepository.getActiveRulesByType(type)
                 }
+                genericParser = GenericTransactionParser(
+                    ambiguousCurrencyDefault = userPreferencesRepository.baseCurrency.first()
+                )
             } finally {
                 Trace.endSection()
             }
@@ -521,10 +530,7 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
 
         val parsers = cachedParsers(sms.sender)
         val parser = parsers.firstOrNull()
-            ?: return if (upper.endsWith("-T") || upper.endsWith("-S"))
-                ParseResult.StoreUnrecognized(sms)
-            else
-                ParseResult.Discard(sms)
+            ?: return parseWithGenericFallback(sms, upper)
 
         val isRecent = sms.timestamp > thirtyDaysAgoMillis
 
@@ -537,6 +543,27 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
             ?: return ParseResult.Discard(sms)
 
         return ParseResult.Transaction(sms, parsed)
+    }
+
+    /**
+     * No registered parser handles this sender. Try the generic catch-all:
+     * confident parse → transaction; financial-looking but unparseable →
+     * review queue. The -T/-S branch keeps the pre-existing behavior for
+     * Indian DLT senders whose content the catch-all can't read either.
+     */
+    private fun parseWithGenericFallback(sms: SmsMessage, upper: String): ParseResult {
+        val generic = genericParser
+        if (generic != null && generic.canHandle(sms.sender)) {
+            generic.parse(sms.body, sms.sender, sms.timestamp)?.let {
+                return ParseResult.Transaction(sms, it)
+            }
+            if (generic.looksFinancial(sms.body))
+                return ParseResult.StoreUnrecognized(sms)
+        }
+        return if (upper.endsWith("-T") || upper.endsWith("-S"))
+            ParseResult.StoreUnrecognized(sms)
+        else
+            ParseResult.Discard(sms)
     }
 
     // ─── Subscription / balance detection (pure parse, zero DB access) ────────

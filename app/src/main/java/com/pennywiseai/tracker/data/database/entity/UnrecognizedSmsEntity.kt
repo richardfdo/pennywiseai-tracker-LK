@@ -9,8 +9,10 @@ import kotlinx.serialization.Serializable
 
 /**
  * Entity for storing unrecognized SMS messages from potential financial providers.
- * Only stores messages from senders ending with -T (transaction) or -S (service) suffixes,
- * which indicate DLT-registered financial service providers.
+ * Stores messages from DLT-registered financial senders (-T transaction / -S
+ * service suffixes) and financial-looking messages from any other alphanumeric
+ * sender that the generic fallback parser could not parse confidently.
+ * OTP/verification bodies are filtered out before insertion (SmsPrivacyFilter).
  */
 @Entity(
     tableName = "unrecognized_sms",
