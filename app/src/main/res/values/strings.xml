@@ -7,4 +7,19 @@
     <string name="widget_description_recent">View your monthly spend and latest transactions at a glance.</string>
     <string name="widget_name_add_transaction">Add Transaction</string>
     <string name="widget_description_add_transaction">Tap to quickly add a manual transaction without opening the app.</string>
+    <string name="ingestion_share_empty">Nothing to import from this share</string>
+    <string name="ingestion_share_unsupported">PennyWise can\'t import this type</string>
+    <string name="ingestion_share_read_error">Couldn\'t read the shared content</string>
+    <string name="ingestion_result_added">Transaction added</string>
+    <string name="ingestion_result_updated">Transaction updated</string>
+    <string name="ingestion_result_review">Saved for review — check Unrecognized SMS</string>
+    <string name="ingestion_result_duplicate">Already added earlier</string>
+    <string name="ingestion_result_blocked">Skipped by one of your rules</string>
+    <string name="ingestion_result_not_found">No transaction found in the shared content</string>
+    <string name="ingestion_statement_imported">Imported %1$d transactions from the statement</string>
+    <string name="ingestion_statement_imported_with_skips">Imported %1$d transactions (%2$d already existed)</string>
+    <string name="ingestion_statement_none">No new transactions found in the statement</string>
+    <string name="gmail_connect_success">Gmail connected — financial emails will be imported</string>
+    <string name="gmail_connect_failed">Couldn\'t connect Gmail</string>
+    <string name="gmail_connect_not_configured">Gmail import isn\'t configured in this build</string>
 </resources>

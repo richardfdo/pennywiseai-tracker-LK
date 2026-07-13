@@ -6,8 +6,10 @@ import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.annotation.StringRes
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.lifecycleScope
+import com.pennywiseai.tracker.R
 import com.pennywiseai.tracker.data.manager.SmsTransactionProcessor
 import com.pennywiseai.tracker.data.manager.SmsTransactionProcessor.Outcome
 import com.pennywiseai.tracker.data.manager.SmsTransactionProcessor.ProcessingResult
@@ -64,7 +66,7 @@ class IngestionActivity : ComponentActivity() {
             MIME_TEXT -> {
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
                 if (text.isNullOrBlank()) {
-                    toastAndFinish(MSG_EMPTY)
+                    toastAndFinish(R.string.ingestion_share_empty)
                 } else {
                     processAndFinish(text)
                 }
@@ -75,13 +77,13 @@ class IngestionActivity : ComponentActivity() {
                     intent, Intent.EXTRA_STREAM, Uri::class.java
                 )
                 if (uri == null) {
-                    toastAndFinish(MSG_EMPTY)
+                    toastAndFinish(R.string.ingestion_share_empty)
                 } else {
                     extractPdfThenFinish(uri)
                 }
             }
 
-            else -> toastAndFinish(MSG_UNSUPPORTED)
+            else -> toastAndFinish(R.string.ingestion_share_unsupported)
         }
     }
 
@@ -97,11 +99,11 @@ class IngestionActivity : ComponentActivity() {
                 withContext(Dispatchers.IO) { PdfTextExtractor.extractText(this@IngestionActivity, uri) }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to extract shared PDF: ${e.message}", e)
-                toastAndFinish(MSG_PDF_ERROR)
+                toastAndFinish(R.string.ingestion_share_read_error)
                 return@launch
             }
             if (text.isBlank()) {
-                toastAndFinish(MSG_EMPTY)
+                toastAndFinish(R.string.ingestion_share_empty)
             } else {
                 processAndFinish(text)
             }
@@ -119,16 +121,17 @@ class IngestionActivity : ComponentActivity() {
                 Log.e(TAG, "Failed to process shared payload: ${e.message}", e)
                 null
             }
-            val message = if (result != null) resultToMessage(result) else MSG_PDF_ERROR
+            val messageRes =
+                if (result != null) resultToMessage(result) else R.string.ingestion_share_read_error
             withContext(Dispatchers.Main) {
-                Toast.makeText(ctx, message, Toast.LENGTH_LONG).show()
+                Toast.makeText(ctx, ctx.getString(messageRes), Toast.LENGTH_LONG).show()
             }
         }
         finish()
     }
 
-    private fun toastAndFinish(message: String) {
-        Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+    private fun toastAndFinish(@StringRes messageRes: Int) {
+        Toast.makeText(applicationContext, getString(messageRes), Toast.LENGTH_LONG).show()
         finish()
     }
 
@@ -141,23 +144,22 @@ class IngestionActivity : ComponentActivity() {
 
         private const val MIME_TEXT = "text/plain"
         private const val MIME_PDF = "application/pdf"
-
-        const val MSG_EMPTY = "Nothing to import from this share"
-        const val MSG_UNSUPPORTED = "PennyWise can't import this type"
-        const val MSG_PDF_ERROR = "Couldn't read the shared file"
     }
 }
 
 /**
- * Pure mapping from a [ProcessingResult] to a user-facing toast message. Kept
- * top-level and Android-free so it is exercised by JVM unit tests in CI.
+ * Pure mapping from a [ProcessingResult] to the string resource of the toast
+ * the user sees. Kept top-level and Android-free (resource IDs are plain ints)
+ * so it is exercised by JVM unit tests in CI. All strings live in
+ * res/values/strings.xml for the Crowdin localization pipeline.
  */
-internal fun resultToMessage(result: ProcessingResult): String = when {
-    result.success && result.outcome == Outcome.UPDATED_DUPLICATE -> "Transaction updated"
-    result.success -> "Transaction added"
-    result.outcome == Outcome.STORED_FOR_REVIEW -> "Saved for review — check Unrecognized SMS"
+@StringRes
+internal fun resultToMessage(result: ProcessingResult): Int = when {
+    result.success && result.outcome == Outcome.UPDATED_DUPLICATE -> R.string.ingestion_result_updated
+    result.success -> R.string.ingestion_result_added
+    result.outcome == Outcome.STORED_FOR_REVIEW -> R.string.ingestion_result_review
     result.outcome == Outcome.SKIPPED_DUPLICATE ||
-        result.outcome == Outcome.SKIPPED_EXISTING -> "Already added earlier"
-    result.outcome == Outcome.BLOCKED -> "Skipped by one of your rules"
-    else -> "No transaction found in the shared content"
+        result.outcome == Outcome.SKIPPED_EXISTING -> R.string.ingestion_result_duplicate
+    result.outcome == Outcome.BLOCKED -> R.string.ingestion_result_blocked
+    else -> R.string.ingestion_result_not_found
 }
