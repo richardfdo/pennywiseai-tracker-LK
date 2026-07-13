@@ -39,6 +39,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pennywiseai.tracker.core.Constants
 import com.pennywiseai.tracker.ui.components.CustomTitleTopAppBar
 import com.pennywiseai.tracker.ui.components.cards.SectionHeaderV2
+import com.pennywiseai.tracker.ingestion.GmailConnectActivity
 import com.pennywiseai.tracker.ui.theme.Dimensions
 import com.pennywiseai.tracker.ui.theme.Spacing
 import com.pennywiseai.tracker.ui.theme.amber_light
@@ -515,6 +516,15 @@ fun SettingsScreen(
                     title = "Import Statement",
                     subtitle = "Import from GPay, PhonePe",
                     onClick = onNavigateToImportStatement,
+                    position = ItemPosition.MIDDLE
+                )
+                SettingsNavItem(
+                    icon = Icons.Default.Email,
+                    iconBgColor = blue_light,
+                    iconTint = blue_dark,
+                    title = "Connect Gmail",
+                    subtitle = "Import bills from emails labeled PennyWise",
+                    onClick = { context.startActivity(GmailConnectActivity.intent(context)) },
                     position = ItemPosition.MIDDLE
                 )
                 SettingsNavItem(
