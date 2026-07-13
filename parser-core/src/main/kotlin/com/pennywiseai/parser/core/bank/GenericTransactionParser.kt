@@ -1,5 +1,6 @@
 package com.pennywiseai.parser.core.bank
 
+import com.pennywiseai.parser.core.ParseConfidence
 import com.pennywiseai.parser.core.ParsedTransaction
 import com.pennywiseai.parser.core.SmsPrivacyFilter
 import com.pennywiseai.parser.core.TransactionType
@@ -11,14 +12,18 @@ import java.math.BigDecimal
  * list — registered parsers always win; this parser only runs as an explicit
  * fallback (see [BankParserFactory.parseWithFallback]).
  *
- * Correctness over recall: a transaction is produced ONLY when the message
- * carries an explicit currency marker adjacent to the amount, so the stored
- * currency is never guessed. The one ambiguity allowed is "Rs"/"₨", which is
- * used by several rupee currencies (LKR, INR, PKR, NPR, …) — it maps to
- * [ambiguousCurrencyDefault], which callers should wire to the user's base
- * currency setting. Messages that look financial but can't be parsed this
- * confidently should be routed to the unrecognized-SMS review queue via
- * [looksFinancial], not inserted.
+ * Confidence semantics:
+ *  - HIGH: the message carries an explicit currency marker adjacent to the
+ *    amount, so the stored currency is never guessed. The one ambiguity
+ *    allowed is "Rs"/"₨" (used by several rupee currencies — LKR, INR, PKR,
+ *    NPR, …), which maps to [ambiguousCurrencyDefault]; callers wire that to
+ *    the user's base-currency setting.
+ *  - LOW: a financial verb and a plausible bare amount exist but no currency
+ *    marker — the currency is assumed ([ambiguousCurrencyDefault]). Pipelines
+ *    MUST route LOW results to the unrecognized-SMS review queue, never into
+ *    the transactions table.
+ * Messages with a verb but no extractable amount return null; [looksFinancial]
+ * still identifies them for review-queue routing.
  */
 class GenericTransactionParser(
     private val ambiguousCurrencyDefault: String = "INR"
@@ -64,7 +69,20 @@ class GenericTransactionParser(
         timestamp: Long
     ): ParsedTransaction? {
         if (!isTransactionMessage(smsBody)) return null
-        val (currency, amount) = extractCurrencyAmount(smsBody) ?: return null
+
+        val explicit = extractCurrencyAmount(smsBody)
+        val currency: String
+        val amount: BigDecimal
+        val confidence: ParseConfidence
+        if (explicit != null) {
+            currency = explicit.first
+            amount = explicit.second
+            confidence = ParseConfidence.HIGH
+        } else {
+            amount = extractBareAmount(smsBody) ?: return null
+            currency = ambiguousCurrencyDefault
+            confidence = ParseConfidence.LOW
+        }
         val type = extractTransactionType(smsBody) ?: return null
 
         return ParsedTransaction(
@@ -79,8 +97,33 @@ class GenericTransactionParser(
             timestamp = timestamp,
             bankName = displayName(sender),
             isFromCard = detectIsCard(smsBody),
-            currency = currency
+            currency = currency,
+            confidence = confidence
         )
+    }
+
+    /**
+     * A bare amount for LOW-confidence parses: the first standalone number
+     * that is not in reference/account/balance context, not a date fragment,
+     * not a percentage, and not a plausible year.
+     */
+    private fun extractBareAmount(message: String): BigDecimal? {
+        for (match in BARE_AMOUNT.findAll(message)) {
+            val prefix = message.substring(
+                maxOf(0, match.range.first - CONTEXT_WINDOW),
+                match.range.first
+            )
+            if (BALANCE_CONTEXT.containsMatchIn(prefix)) continue
+            if (PROTECTED_PREFIX.containsMatchIn(prefix)) continue
+
+            val raw = match.groupValues[1]
+            if (raw.length == 4 && '.' !in raw && ',' !in raw && raw.toInt() in 1900..2099) continue
+
+            val amount = raw.replace(",", "").toBigDecimalOrNull() ?: continue
+            if (amount <= BigDecimal.ZERO) continue
+            return amount
+        }
+        return null
     }
 
     override fun extractTransactionType(message: String): TransactionType? {
@@ -176,6 +219,14 @@ class GenericTransactionParser(
 
         private val BALANCE_WITH_CURRENCY = Regex(
             """\b(?:bal(?:ance)?|avl\s+bal|available\s+balance)\s*:?\s*(?:\b(?:$ISO_CODES|Rs)\.?|[₹₨])\s*$AMOUNT""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val BARE_AMOUNT = Regex("""(?<![\d.,/-])([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?![\d.,/%-])""")
+
+        /** Reference/account/code context — a number here is not an amount. */
+        private val PROTECTED_PREFIX = Regex(
+            """\b(?:ref(?:erence)?|txn|transaction|utr|rrn|upi|imps|neft|rtgs|order|invoice|bill|no|num(?:ber)?|id|a/c|acc?(?:oun)?t|card|ending(?:\s+with)?|ends\s+with|last|otp|code|pin)\s*[.:#-]?\s*$""",
             RegexOption.IGNORE_CASE
         )
 

@@ -2,6 +2,14 @@ package com.pennywiseai.parser.core
 
 import java.math.BigDecimal
 
+/**
+ * How confident the parser is in the extracted fields. Registered bank parsers
+ * always produce HIGH. The generic fallback parser produces LOW when it had to
+ * assume the currency (no explicit marker in the message) — LOW results must be
+ * routed to the unrecognized-SMS review queue, never inserted as transactions.
+ */
+enum class ParseConfidence { HIGH, LOW }
+
 data class ParsedTransaction(
     val amount: BigDecimal,
     val type: TransactionType,
@@ -23,7 +31,8 @@ data class ParsedTransaction(
     // running balance but no per-account number, because the whole wallet IS the
     // account. When true, the app derives a single service-level account row from
     // the balance instead of requiring an accountLast4.
-    val isMobileWallet: Boolean = false
+    val isMobileWallet: Boolean = false,
+    val confidence: ParseConfidence = ParseConfidence.HIGH
 ) {
     fun generateTransactionId(): String {
         val normalizedAmount = amount.setScale(2, java.math.RoundingMode.HALF_UP)

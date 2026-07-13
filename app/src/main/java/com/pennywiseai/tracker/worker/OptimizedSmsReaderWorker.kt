@@ -8,25 +8,17 @@ import android.util.Log
 import androidx.core.net.toUri
 import androidx.hilt.work.HiltWorker
 import androidx.work.*
+import com.pennywiseai.parser.core.ParseConfidence
 import com.pennywiseai.parser.core.ParsedTransaction
 import com.pennywiseai.parser.core.SmsPrivacyFilter
 import com.pennywiseai.parser.core.bank.*
-import com.pennywiseai.tracker.data.database.entity.AccountBalanceEntity
-import com.pennywiseai.tracker.data.database.entity.ProfileEntity
-import com.pennywiseai.tracker.data.database.entity.CardType
 import com.pennywiseai.tracker.data.database.entity.TransactionType
 import com.pennywiseai.tracker.data.database.entity.UnrecognizedSmsEntity
-import com.pennywiseai.tracker.data.manager.TransactionDeduplication
-import com.pennywiseai.tracker.data.mapper.toEntity
-import com.pennywiseai.tracker.data.mapper.toEntityType
-import com.pennywiseai.tracker.data.mapper.withRedactedSmsBody
+import com.pennywiseai.tracker.data.manager.SmsTransactionProcessor
 import com.pennywiseai.tracker.core.TimeConstants
 import com.pennywiseai.tracker.data.preferences.UserPreferencesRepository
 import com.pennywiseai.tracker.data.repository.*
-import com.pennywiseai.tracker.domain.model.rule.TransactionRule
 import com.pennywiseai.tracker.domain.repository.RuleRepository
-import com.pennywiseai.tracker.domain.service.RuleEngine
-import com.pennywiseai.tracker.utils.CurrencyFormatter
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.*
@@ -34,7 +26,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.flow.first
 import kotlinx.datetime.toJavaLocalDateTime
-import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -64,13 +55,12 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
     private val transactionRepository: TransactionRepository,
     private val subscriptionRepository: SubscriptionRepository,
     private val accountBalanceRepository: AccountBalanceRepository,
-    private val cardRepository: CardRepository,
     private val llmRepository: LlmRepository,
     private val merchantMappingRepository: MerchantMappingRepository,
     private val userPreferencesRepository: UserPreferencesRepository,
     private val unrecognizedSmsRepository: UnrecognizedSmsRepository,
     private val ruleRepository: RuleRepository,
-    private val ruleEngine: RuleEngine,
+    private val smsTransactionProcessor: SmsTransactionProcessor,
     private val generateIncomeAutopayUseCase: com.pennywiseai.tracker.domain.usecase.GenerateIncomeAutopayUseCase
 ) : CoroutineWorker(appContext, workerParams) {
 
@@ -139,17 +129,11 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
         parserCache.computeIfAbsent(sender) { ParserHolder(BankParserFactory.getParsers(sender)) }.parsers
 
     /**
-     * Merchant-name to custom category, preloaded once at scan start.
-     * Previously: 1 DB read per transaction. Now: 1 DB read total, O(1) lookup per transaction.
+     * Merchant mappings + rules preloaded once at scan start and handed to
+     * SmsTransactionProcessor per save. Previously: one merchant-mapping and
+     * one rule query per transaction; now: one DB read each per scan.
      */
-    private var merchantMappingCache: Map<String, String> = emptyMap()
-
-    /**
-     * Rules preloaded by transaction type at scan start.
-     * Previously: getActiveRulesByType DB call per transaction.
-     * Now: one call per TransactionType (4 total), zero DB calls per transaction.
-     */
-    private var ruleCache: Map<TransactionType, List<TransactionRule>> = emptyMap()
+    private var scanCaches: SmsTransactionProcessor.ScanCaches? = null
 
     /**
      * Catch-all for senders with no registered parser, configured with the
@@ -275,19 +259,6 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
         }
     }
 
-    private enum class SaveOutcome {
-        SAVED,
-        UPDATED_DUPLICATE,
-        SKIPPED_DUPLICATE,
-        SKIPPED
-    }
-
-    private data class DeferredBalanceUpdate(
-        val parsed: ParsedTransaction,
-        val entity: com.pennywiseai.tracker.data.database.entity.TransactionEntity,
-        val transactionId: Long
-    )
-
     // ─── Expedited work ───────────────────────────────────────────────────────
 
     override suspend fun getForegroundInfo(): ForegroundInfo =
@@ -332,18 +303,22 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
             val now = System.currentTimeMillis()
 
             Trace.beginSection("preloadCaches")
+            val caches: SmsTransactionProcessor.ScanCaches
             try {
-                merchantMappingCache = merchantMappingRepository.getAllMappingsAsMap()
-                ruleCache = TransactionType.entries.associateWith { type ->
-                    ruleRepository.getActiveRulesByType(type)
-                }
+                caches = SmsTransactionProcessor.ScanCaches(
+                    merchantCategories = merchantMappingRepository.getAllMappingsAsMap(),
+                    rulesByType = TransactionType.entries.associateWith { type ->
+                        ruleRepository.getActiveRulesByType(type)
+                    }
+                )
+                scanCaches = caches
                 genericParser = GenericTransactionParser(
                     ambiguousCurrencyDefault = userPreferencesRepository.baseCurrency.first()
                 )
             } finally {
                 Trace.endSection()
             }
-            Log.i(TAG, "Caches: ${merchantMappingCache.size} merchant mappings, ${ruleCache.values.map { it.size }.sum()} rules")
+            Log.i(TAG, "Caches: ${caches.merchantCategories.size} merchant mappings, ${caches.rulesByType.values.sumOf { it.size }} rules")
 
             // Fast COUNT queries — avoids loading all messages before the pipeline
             val smsCount = countSmsMessages(scanStartTime)
@@ -430,19 +405,9 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
             results.close()
         }
 
-        // Stage 3 – Save (single sequential coroutine — no balance race conditions)
-        // Balance updates run concurrently via a dedicated consumer so they never block the saver.
-        val balanceUpdates = Channel<DeferredBalanceUpdate>(Channel.BUFFERED)
-        val balanceUpdater = launch(Dispatchers.IO) {
-            for (update in balanceUpdates) {
-                try { processBalanceUpdate(update.parsed, update.entity, update.transactionId) }
-                catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    Log.e(TAG, "Balance update failed: ${e.message}")
-                }
-            }
-        }
-
+        // Stage 3 – Save (single sequential coroutine — no balance race conditions).
+        // Persistence is delegated to SmsTransactionProcessor, the same code path
+        // the real-time receiver uses, with preloaded caches for bulk throughput.
         val saver = launch(Dispatchers.IO) {
             Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND)
             val unrecognizedBatch = ArrayList<SmsMessage>(UNRECOGNIZED_BATCH_SIZE)
@@ -470,19 +435,28 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
                             stats.parsed.incrementAndGet()
                             Trace.beginSection("saveTransaction")
                             try {
-                                when (saveTransaction(result.parsed, result.sms, stats, balanceUpdates)) {
-                                    SaveOutcome.SAVED -> {
+                                val saveResult = smsTransactionProcessor.saveParsedTransaction(
+                                    result.parsed,
+                                    result.sms.body,
+                                    caches = scanCaches,
+                                    enqueueWidgetUpdate = false
+                                )
+                                when (saveResult.outcome) {
+                                    SmsTransactionProcessor.Outcome.SAVED -> {
                                         stats.saved.incrementAndGet()
                                         widgetNeedsUpdate = true
                                     }
-                                    SaveOutcome.UPDATED_DUPLICATE -> {
+                                    SmsTransactionProcessor.Outcome.UPDATED_DUPLICATE -> {
                                         stats.duplicates.incrementAndGet()
                                         widgetNeedsUpdate = true
                                     }
-                                    SaveOutcome.SKIPPED_DUPLICATE -> {
+                                    SmsTransactionProcessor.Outcome.SKIPPED_DUPLICATE -> {
                                         stats.duplicates.incrementAndGet()
                                     }
-                                    SaveOutcome.SKIPPED -> Unit
+                                    SmsTransactionProcessor.Outcome.BLOCKED -> {
+                                        stats.blocked.incrementAndGet()
+                                    }
+                                    else -> Unit
                                 }
                             } finally {
                                 Trace.endSection()
@@ -506,8 +480,6 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
         }
 
         saver.join()
-        balanceUpdates.close()
-        balanceUpdater.join()
 
         // Persist scan state after all stages (including saving) finish successfully
         userPreferencesRepository.setLastScanTimestamp(now)
@@ -547,15 +519,20 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
 
     /**
      * No registered parser handles this sender. Try the generic catch-all:
-     * confident parse → transaction; financial-looking but unparseable →
-     * review queue. The -T/-S branch keeps the pre-existing behavior for
-     * Indian DLT senders whose content the catch-all can't read either.
+     * HIGH-confidence parse → transaction; LOW confidence (assumed currency)
+     * or financial-looking but unparseable → review queue. The -T/-S branch
+     * keeps the pre-existing behavior for Indian DLT senders whose content
+     * the catch-all can't read either.
      */
     private fun parseWithGenericFallback(sms: SmsMessage, upper: String): ParseResult {
         val generic = genericParser
         if (generic != null && generic.canHandle(sms.sender)) {
-            generic.parse(sms.body, sms.sender, sms.timestamp)?.let {
-                return ParseResult.Transaction(sms, it)
+            val parsed = generic.parse(sms.body, sms.sender, sms.timestamp)
+            if (parsed != null) {
+                return if (parsed.confidence == ParseConfidence.HIGH)
+                    ParseResult.Transaction(sms, parsed)
+                else
+                    ParseResult.StoreUnrecognized(sms)
             }
             if (generic.looksFinancial(sms.body))
                 return ParseResult.StoreUnrecognized(sms)
@@ -683,241 +660,6 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
         }
 
         else -> null
-    }
-
-    // ─── Stage 3b: Regular transactions ──────────────────────────────────────
-
-    private suspend fun saveTransaction(
-        parsed: ParsedTransaction,
-        sms: SmsMessage,
-        stats: ProcessingStats,
-        balanceUpdates: SendChannel<DeferredBalanceUpdate>
-    ): SaveOutcome = try {
-        coroutineScope {
-            // Redact OTP-like digit tokens from the body before anything is
-            // persisted (transactions.sms_body, account_balance.sms_source).
-            val sanitized = parsed.withRedactedSmsBody()
-            val entity = sanitized.toEntity()
-            val hashDeferred = async { transactionRepository.getTransactionByHash(entity.transactionHash) }
-
-            val customCategory = merchantMappingCache[entity.merchantName]
-            val mapped = if (customCategory != null) entity.copy(category = customCategory) else entity
-
-            val activeRules = ruleCache[mapped.transactionType] ?: emptyList()
-            val isBlocked = ruleEngine.shouldBlockTransaction(mapped, sms.body, activeRules) != null
-
-            if (hashDeferred.await() != null) return@coroutineScope SaveOutcome.SKIPPED
-
-            if (isBlocked) {
-                stats.blocked.incrementAndGet()
-                return@coroutineScope SaveOutcome.SKIPPED
-            }
-
-            val (withRules, ruleApps) = ruleEngine.evaluateRules(mapped, sms.body, activeRules)
-
-            val matchedSub = subscriptionRepository.matchTransactionToSubscription(
-                withRules.merchantName, withRules.amount
-            )
-            val finalEntity = if (matchedSub != null) {
-                subscriptionRepository.updateNextPaymentDateAfterCharge(
-                    matchedSub.id, withRules.dateTime.toLocalDate()
-                )
-                withRules.copy(isRecurring = true)
-            } else withRules
-
-            val duplicate = transactionRepository.findPotentialDuplicates(finalEntity).firstOrNull()
-            if (duplicate != null) {
-                if (TransactionDeduplication.shouldReplaceWithIncoming(duplicate, finalEntity)) {
-                    val replacement = finalEntity.copy(
-                        id = duplicate.id,
-                        transactionHash = duplicate.transactionHash,
-                        isRecurring = duplicate.isRecurring || finalEntity.isRecurring,
-                        createdAt = duplicate.createdAt
-                    )
-                    transactionRepository.updateTransaction(replacement)
-                    accountBalanceRepository.deleteBalancesForTransaction(duplicate.id)
-                    replaceRuleApplications(duplicate.id, ruleApps)
-                    balanceUpdates.send(DeferredBalanceUpdate(sanitized, replacement, duplicate.id))
-                    return@coroutineScope SaveOutcome.UPDATED_DUPLICATE
-                }
-                return@coroutineScope SaveOutcome.SKIPPED_DUPLICATE
-            }
-
-            val rowId = transactionRepository.insertTransaction(finalEntity)
-            if (rowId == -1L) return@coroutineScope SaveOutcome.SKIPPED
-
-            saveRuleApplications(rowId, ruleApps)
-            balanceUpdates.send(DeferredBalanceUpdate(sanitized, finalEntity, rowId))
-            SaveOutcome.SAVED
-        }
-    } catch (e: Exception) {
-        if (e is CancellationException) throw e
-        Log.e(TAG, "Error saving transaction: ${e.message}")
-        SaveOutcome.SKIPPED
-    }
-
-    private suspend fun replaceRuleApplications(
-        transactionId: Long,
-        ruleApps: List<com.pennywiseai.tracker.domain.model.rule.RuleApplication>
-    ) {
-        ruleRepository.deleteRuleApplicationsForTransaction(transactionId.toString())
-        saveRuleApplications(transactionId, ruleApps)
-    }
-
-    private suspend fun saveRuleApplications(
-        transactionId: Long,
-        ruleApps: List<com.pennywiseai.tracker.domain.model.rule.RuleApplication>
-    ) {
-        if (ruleApps.isEmpty()) return
-        ruleRepository.saveRuleApplications(
-            ruleApps.map { it.copy(transactionId = transactionId.toString()) }
-        )
-    }
-
-    // ─── Balance update ───────────────────────────────────────────────────────
-
-// ─── Balance update ───────────────────────────────────────────────────────
-
-    private suspend fun processBalanceUpdate(
-        parsed: ParsedTransaction,
-        entity: com.pennywiseai.tracker.data.database.entity.TransactionEntity,
-        rowId: Long
-    ) {
-        val accountLast4 = parsed.accountLast4 ?: run {
-            // Mobile-money wallets (eMola, M-Pesa Mozambique) have no per-account
-            // number — the whole wallet is one account. Derive a service-level row
-            // from the running balance so a full re-scan also creates it, matching
-            // SmsTransactionProcessor.
-            if (parsed.isMobileWallet && parsed.balance != null) {
-                upsertWalletBalance(parsed, entity, rowId)
-            }
-            return
-        }
-
-        val card = if (parsed.isFromCard) {
-            (cardRepository.getCard(parsed.bankName, accountLast4)
-                ?: run {
-                    cardRepository.findOrCreateCard(
-                        accountLast4, parsed.bankName,
-                        isCredit = parsed.type.toEntityType() == TransactionType.CREDIT
-                    )
-                    cardRepository.getCard(parsed.bankName, accountLast4)
-                }
-                )?.also { c ->
-                cardRepository.updateCardBalance(
-                    cardId  = c.id,
-                    balance = parsed.balance,
-                    source  = parsed.smsBody.take(200),
-                    date    = parsed.timestamp.toLocalDateTime()
-                )
-            }
-        } else null
-
-        val targetAccount = when {
-            card == null                                                 -> accountLast4
-            card.cardType == CardType.CREDIT                             -> accountLast4
-            card.cardType == CardType.DEBIT && card.accountLast4 != null -> card.accountLast4
-            else                                                         -> return
-        }
-
-        val isCreditCard = card?.cardType == CardType.CREDIT ||
-                parsed.type.toEntityType() == TransactionType.CREDIT
-
-        val existing = accountBalanceRepository.getLatestBalance(parsed.bankName, targetAccount)
-
-        // 1. Calculate the new balance
-        val newBalance = when {
-            // Explicit balance from SMS takes priority
-            parsed.balance != null -> parsed.balance!!
-
-            // For Credit Cards: usually transaction amount adds to current outstanding balance
-            isCreditCard -> (existing?.balance ?: BigDecimal.ZERO) + parsed.amount
-
-            // For existing Credit Card accounts receiving a payment (INCOME)
-            existing?.isCreditCard == true && parsed.type.toEntityType() == TransactionType.INCOME -> {
-                (existing.balance - parsed.amount).max(BigDecimal.ZERO)
-            }
-
-            // Standard fallback calculation based on transaction type
-            else -> {
-                val cur = existing?.balance ?: BigDecimal.ZERO
-                when (parsed.type.toEntityType()) {
-                    TransactionType.INCOME -> cur + parsed.amount
-                    TransactionType.EXPENSE, TransactionType.INVESTMENT -> (cur - parsed.amount).max(BigDecimal.ZERO)
-                    else -> cur
-                }
-            }
-        }
-
-        // Credit-card SMS report the AVAILABLE limit, not the total. The UI derives
-        // available = creditLimit − balance, so store total = available + outstanding
-        // (the post-transaction balance). Falls back to the existing stored limit when
-        // the SMS carries no limit. (#486)
-        val resolvedCreditLimit = if (isCreditCard && parsed.creditLimit != null) {
-            parsed.creditLimit!! + newBalance
-        } else {
-            existing?.creditLimit
-        }
-
-        val balanceEntity = AccountBalanceEntity(
-            bankName      = parsed.bankName,
-            accountLast4  = targetAccount,
-            balance       = newBalance,
-            timestamp     = entity.dateTime,
-            transactionId = if (rowId != -1L) rowId else null,
-            creditLimit   = resolvedCreditLimit,
-            isCreditCard  = isCreditCard || (existing?.isCreditCard ?: false),
-            smsSource     = parsed.smsBody.take(500),
-            sourceType    = "TRANSACTION",
-            currency      = parsed.currency,
-            profileId     = existing?.profileId ?: ProfileEntity.PERSONAL_ID,
-            alias         = existing?.alias,
-            lowBalanceThreshold = existing?.lowBalanceThreshold
-        )
-
-        accountBalanceRepository.insertBalance(balanceEntity)
-
-        val logMsg = if (parsed.creditLimit != null) {
-            "Saved balance/limit (${CurrencyFormatter.formatCurrency(parsed.creditLimit!!, parsed.currency)})"
-        } else {
-            "Saved balance (${CurrencyFormatter.formatCurrency(newBalance, parsed.currency)})"
-        }
-        Log.i(TAG, logMsg)
-    }
-
-    /**
-     * Derives a single service-level account row for a mobile-money wallet
-     * (eMola, M-Pesa Mozambique). No per-account number, never a card/credit —
-     * keyed on bankName + [AccountBalanceEntity.WALLET_ACCOUNT_MARKER], balance
-     * taken straight from the SMS. Mirrors SmsTransactionProcessor.upsertWalletBalance.
-     */
-    private suspend fun upsertWalletBalance(
-        parsed: ParsedTransaction,
-        entity: com.pennywiseai.tracker.data.database.entity.TransactionEntity,
-        rowId: Long
-    ) {
-        val balance = parsed.balance ?: return
-        val existing = accountBalanceRepository.getLatestBalance(
-            parsed.bankName,
-            AccountBalanceEntity.WALLET_ACCOUNT_MARKER
-        )
-        val balanceEntity = AccountBalanceEntity(
-            bankName      = parsed.bankName,
-            accountLast4  = AccountBalanceEntity.WALLET_ACCOUNT_MARKER,
-            balance       = balance,
-            timestamp     = entity.dateTime,
-            transactionId = if (rowId != -1L) rowId else null,
-            creditLimit   = null,
-            isCreditCard  = false,
-            smsSource     = parsed.smsBody.take(500),
-            sourceType    = "TRANSACTION",
-            currency      = parsed.currency,
-            profileId     = existing?.profileId ?: ProfileEntity.PERSONAL_ID,
-            alias         = existing?.alias,
-            lowBalanceThreshold = existing?.lowBalanceThreshold
-        )
-        accountBalanceRepository.insertBalance(balanceEntity)
-        Log.i(TAG, "Saved wallet balance for ${parsed.bankName}")
     }
 
     // ─── Unrecognized SMS batch ────────────────────────────────────────────────

@@ -1,5 +1,6 @@
 package com.pennywiseai.parser.core.bank
 
+import com.pennywiseai.parser.core.ParseConfidence
 import com.pennywiseai.parser.core.TransactionType
 import com.pennywiseai.parser.core.test.ExpectedTransaction
 import com.pennywiseai.parser.core.test.ParserTestCase
@@ -113,12 +114,6 @@ class GenericTransactionParserTest {
                 message = "Your credit card payment of LKR 15,000.00 is due on 15/07/2026",
                 sender = "COMBANK",
                 shouldParse = false
-            ),
-            ParserTestCase(
-                name = "No explicit currency marker means no transaction",
-                message = "Your account has been debited with 5000 for the standing order",
-                sender = "COMBANK",
-                shouldParse = false
             )
         )
 
@@ -136,10 +131,37 @@ class GenericTransactionParserTest {
     }
 
     @Test
+    fun `explicit currency marker yields HIGH confidence`() {
+        val parsed = parser.parse(
+            "Debited LKR 900.00 at ODEL on 10/07/2026",
+            "COMBANK",
+            0L
+        )
+        assertNotNull(parsed)
+        assertEquals(ParseConfidence.HIGH, parsed!!.confidence)
+    }
+
+    @Test
+    fun `no currency marker parses with LOW confidence and default currency`() {
+        // Verb + bare amount but no currency: the currency is assumed, so the
+        // result is LOW confidence — pipelines route it to the review queue,
+        // never into the transactions table.
+        val parsed = parser.parse(
+            "Your account has been debited with 5000 for the standing order",
+            "COMBANK",
+            0L
+        )
+        assertNotNull(parsed)
+        assertEquals(ParseConfidence.LOW, parsed!!.confidence)
+        assertEquals(BigDecimal("5000"), parsed.amount)
+        assertEquals("LKR", parsed.currency)
+    }
+
+    @Test
     fun `looksFinancial routes unparseable transactions to review`() {
-        // Financial verb + digits but no currency marker: parse() returns null
-        // yet the message should reach the review queue.
-        val body = "Your account has been debited with 5000 for the standing order"
+        // Financial verb + digits, but the only number is a reference —
+        // parse() returns null yet the message should reach the review queue.
+        val body = "Payment received. Ref 987654321"
         assertNull(parser.parse(body, "COMBANK", 0L))
         assertTrue(parser.looksFinancial(body))
 
