@@ -11,6 +11,7 @@ import com.pennywiseai.tracker.data.database.entity.TransactionEntity
 import com.pennywiseai.tracker.data.database.entity.TransactionType
 import com.pennywiseai.tracker.data.mapper.toEntity
 import com.pennywiseai.tracker.data.mapper.toEntityType
+import com.pennywiseai.tracker.data.mapper.withRedactedSmsBody
 import com.pennywiseai.tracker.data.repository.AccountBalanceRepository
 import com.pennywiseai.tracker.data.repository.CardRepository
 import com.pennywiseai.tracker.data.repository.MerchantMappingRepository
@@ -105,8 +106,10 @@ class SmsTransactionProcessor @Inject constructor(
         smsBody: String
     ): ProcessingResult {
         return try {
-            // Convert to entity
-            val entity = parsedTransaction.toEntity()
+            // Redact OTP-like digit tokens from the body before anything is
+            // persisted (transactions.sms_body, account_balance.sms_source).
+            val sanitized = parsedTransaction.withRedactedSmsBody()
+            val entity = sanitized.toEntity()
 
             // Check if this transaction was previously deleted by the user
             val existingTransaction = transactionRepository.getTransactionByHash(entity.transactionHash)
@@ -181,7 +184,7 @@ class SmsTransactionProcessor @Inject constructor(
                 }
 
                 // Process balance updates
-                processBalanceUpdate(parsedTransaction, finalEntity, rowId)
+                processBalanceUpdate(sanitized, finalEntity, rowId)
 
                 // Trigger widget refresh for recent transactions
                 com.pennywiseai.tracker.widget.RecentTransactionsWidgetUpdateWorker.enqueueOneShot(appContext)

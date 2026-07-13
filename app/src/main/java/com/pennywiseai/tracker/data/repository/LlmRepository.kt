@@ -185,11 +185,23 @@ class LlmRepository @Inject constructor(
     suspend fun getMessageCount(): Int = chatDao.getMessageCount()
 
     private suspend fun buildSystemPrompt(context: ChatContext): String {
+        val currency = userPreferencesRepository.baseCurrency.first()
+        return buildSystemPromptText(context, currency)
+    }
+
+    companion object {
+        private const val TAG = "LlmRepository"
+
+        /**
+         * Pure prompt construction — no repository or DAO access — so unit
+         * tests can assert the privacy invariant: only aggregated fields
+         * (never raw SMS bodies) reach the on-device LLM.
+         */
+        internal fun buildSystemPromptText(context: ChatContext, currency: String): String {
         val monthSummary = context.monthSummary
         val topCategories = context.topCategories
         val activeSubs = context.activeSubscriptions
         val stats = context.quickStats
-        val currency = userPreferencesRepository.baseCurrency.first()
 
         val totalSubAmount = activeSubs.map { it.amount.toDouble() }.sum().toBigDecimal()
         val upcomingPayments = activeSubs.filter { it.nextPaymentDays <= 7 }
@@ -229,6 +241,7 @@ class LlmRepository @Inject constructor(
         - For lists, use simple dashes or numbers
         - Keep responses clean and readable without formatting
         """.trimIndent()
+        }
     }
 
     suspend fun updateSystemPrompt() {
@@ -261,9 +274,5 @@ class LlmRepository @Inject constructor(
 
         What would you like to know?
         """.trimIndent()
-    }
-
-    companion object {
-        private const val TAG = "LlmRepository"
     }
 }

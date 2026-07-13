@@ -9,6 +9,7 @@ import androidx.core.net.toUri
 import androidx.hilt.work.HiltWorker
 import androidx.work.*
 import com.pennywiseai.parser.core.ParsedTransaction
+import com.pennywiseai.parser.core.SmsPrivacyFilter
 import com.pennywiseai.parser.core.bank.*
 import com.pennywiseai.tracker.data.database.entity.AccountBalanceEntity
 import com.pennywiseai.tracker.data.database.entity.ProfileEntity
@@ -18,6 +19,7 @@ import com.pennywiseai.tracker.data.database.entity.UnrecognizedSmsEntity
 import com.pennywiseai.tracker.data.manager.TransactionDeduplication
 import com.pennywiseai.tracker.data.mapper.toEntity
 import com.pennywiseai.tracker.data.mapper.toEntityType
+import com.pennywiseai.tracker.data.mapper.withRedactedSmsBody
 import com.pennywiseai.tracker.core.TimeConstants
 import com.pennywiseai.tracker.data.preferences.UserPreferencesRepository
 import com.pennywiseai.tracker.data.repository.*
@@ -665,7 +667,10 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
         balanceUpdates: SendChannel<DeferredBalanceUpdate>
     ): SaveOutcome = try {
         coroutineScope {
-            val entity = parsed.toEntity()
+            // Redact OTP-like digit tokens from the body before anything is
+            // persisted (transactions.sms_body, account_balance.sms_source).
+            val sanitized = parsed.withRedactedSmsBody()
+            val entity = sanitized.toEntity()
             val hashDeferred = async { transactionRepository.getTransactionByHash(entity.transactionHash) }
 
             val customCategory = merchantMappingCache[entity.merchantName]
@@ -705,7 +710,7 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
                     transactionRepository.updateTransaction(replacement)
                     accountBalanceRepository.deleteBalancesForTransaction(duplicate.id)
                     replaceRuleApplications(duplicate.id, ruleApps)
-                    balanceUpdates.send(DeferredBalanceUpdate(parsed, replacement, duplicate.id))
+                    balanceUpdates.send(DeferredBalanceUpdate(sanitized, replacement, duplicate.id))
                     return@coroutineScope SaveOutcome.UPDATED_DUPLICATE
                 }
                 return@coroutineScope SaveOutcome.SKIPPED_DUPLICATE
@@ -715,7 +720,7 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
             if (rowId == -1L) return@coroutineScope SaveOutcome.SKIPPED
 
             saveRuleApplications(rowId, ruleApps)
-            balanceUpdates.send(DeferredBalanceUpdate(parsed, finalEntity, rowId))
+            balanceUpdates.send(DeferredBalanceUpdate(sanitized, finalEntity, rowId))
             SaveOutcome.SAVED
         }
     } catch (e: Exception) {
@@ -891,18 +896,24 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
     // ─── Unrecognized SMS batch ────────────────────────────────────────────────
 
     private suspend fun flushUnrecognizedBatch(batch: ArrayList<SmsMessage>) {
-        val entities = batch.map { sms ->
-            UnrecognizedSmsEntity(
-                sender     = sms.sender,
-                smsBody    = sms.body,
-                receivedAt = sms.timestamp.toLocalDateTime()
-            )
-        }
-        try {
-            unrecognizedSmsRepository.insertAll(entities)
-        } catch (e: Exception) {
-            if (e is CancellationException) throw e
-            Log.e(TAG, "Error storing unrecognized SMS batch: ${e.message}")
+        // This table stores raw bodies for user review — OTP/verification
+        // messages must never reach it.
+        val entities = batch
+            .filterNot { SmsPrivacyFilter.shouldDrop(it.body) }
+            .map { sms ->
+                UnrecognizedSmsEntity(
+                    sender     = sms.sender,
+                    smsBody    = sms.body,
+                    receivedAt = sms.timestamp.toLocalDateTime()
+                )
+            }
+        if (entities.isNotEmpty()) {
+            try {
+                unrecognizedSmsRepository.insertAll(entities)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.e(TAG, "Error storing unrecognized SMS batch: ${e.message}")
+            }
         }
         batch.clear()
     }
