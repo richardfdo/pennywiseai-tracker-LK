@@ -37,17 +37,35 @@ class GmailService @Inject constructor() {
         }
     }
 
-    /** Ids of messages matching [query], newest first (Gmail's default order). */
-    suspend fun listMessageIds(accessToken: String, query: String, maxResults: Int): List<String> {
-        val response = client.get("$BASE_URL/messages") {
-            parameter("q", query)
-            parameter("maxResults", maxResults)
-            header(HttpHeaders.Authorization, "Bearer $accessToken")
-        }
-        val root = parseOrThrow(response.status, response.bodyAsText(), "list")
-        return root["messages"]?.jsonArray
-            ?.mapNotNull { it.jsonObject["id"]?.jsonPrimitive?.content }
-            ?: emptyList()
+    /**
+     * All message ids matching [query], newest first, following `nextPageToken`
+     * across pages so the caller sees the whole match set — not just the first
+     * page. Bounded by [maxPages] as a runaway guard.
+     */
+    suspend fun listMessageIds(
+        accessToken: String,
+        query: String,
+        pageSize: Int,
+        maxPages: Int
+    ): List<String> {
+        val ids = mutableListOf<String>()
+        var pageToken: String? = null
+        var pages = 0
+        do {
+            val response = client.get("$BASE_URL/messages") {
+                parameter("q", query)
+                parameter("maxResults", pageSize)
+                pageToken?.let { parameter("pageToken", it) }
+                header(HttpHeaders.Authorization, "Bearer $accessToken")
+            }
+            val root = parseOrThrow(response.status, response.bodyAsText(), "list")
+            root["messages"]?.jsonArray?.forEach { el ->
+                el.jsonObject["id"]?.jsonPrimitive?.content?.let { ids += it }
+            }
+            pageToken = root["nextPageToken"]?.jsonPrimitive?.content
+            pages++
+        } while (pageToken != null && pages < maxPages)
+        return ids
     }
 
     /** Full message (headers + MIME payload) for [GmailMessageParser]. */

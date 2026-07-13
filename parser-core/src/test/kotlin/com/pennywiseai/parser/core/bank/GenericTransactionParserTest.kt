@@ -19,6 +19,42 @@ class GenericTransactionParserTest {
 
     private val parser = GenericTransactionParser(ambiguousCurrencyDefault = "LKR")
 
+    @Test
+    fun `dollar sign resolves to base currency, not hardcoded USD`() {
+        val aud = GenericTransactionParser(ambiguousCurrencyDefault = "AUD")
+        val parsed = aud.parse("Purchase of \$25.99 at COLES on card ending 4521", "COLES", 0L)
+        assertNotNull(parsed)
+        assertEquals("AUD", parsed!!.currency)
+        assertEquals(BigDecimal("25.99"), parsed.amount)
+        assertEquals(ParseConfidence.HIGH, parsed.confidence)
+    }
+
+    @Test
+    fun `credit-limit amount stated before the real spend is not chosen`() {
+        // "Rs.50,000 is your available credit limit. Rs.2,000 spent…" must pick
+        // 2,000 (the spend), not 50,000 (the limit that follows-labels itself).
+        val parsed = parser.parse(
+            "Rs.50,000 is your available credit limit. Rs.2,000 spent on card XX1234",
+            "MYBANK",
+            0L
+        )
+        assertNotNull(parsed)
+        assertEquals(BigDecimal("2000"), parsed!!.amount)
+    }
+
+    @Test
+    fun `trailing balance clause does not steal the real amount`() {
+        // Regression guard: the genuine spend must still win when a balance is
+        // mentioned in a separate later clause with its own number.
+        val parsed = parser.parse(
+            "Spent LKR 4,500.00 at KEELLS on 12/07/2026. Avl Bal LKR 78,450.10",
+            "COMBANK",
+            0L
+        )
+        assertNotNull(parsed)
+        assertEquals(BigDecimal("4500.00"), parsed!!.amount)
+    }
+
     @TestFactory
     fun `generic parser handles unknown-bank financial SMS`(): List<DynamicTest> {
         val cases = listOf(

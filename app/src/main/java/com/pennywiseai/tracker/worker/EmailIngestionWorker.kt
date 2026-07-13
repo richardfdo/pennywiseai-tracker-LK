@@ -64,13 +64,26 @@ class EmailIngestionWorker @AssistedInject constructor(
 
         return try {
             val watermark = gmailTokenStore.lastSyncInternalDate()
-            val messageIds = gmailService.listMessageIds(accessToken, GMAIL_QUERY, MAX_MESSAGES)
+            // Bound the query to mail newer than the watermark (Gmail `after:` is
+            // seconds-granular; the per-message millis check below dedupes the
+            // boundary second) and page through ALL matches, so a labeled backlog
+            // larger than one page is never dropped.
+            val query = if (watermark > 0) "$GMAIL_QUERY after:${watermark / 1000}" else GMAIL_QUERY
+            val messageIds = gmailService.listMessageIds(accessToken, query, PAGE_SIZE, MAX_PAGES)
+            if (messageIds.isEmpty()) return Result.success()
+
             var newestSeen = watermark
             var processed = 0
 
-            // Gmail lists newest-first; process oldest-first so the watermark
-            // only ever moves forward past fully-processed messages.
+            // Gmail lists newest-first; process oldest-first and advance the
+            // watermark per message, so a per-run cap leaves the watermark at a
+            // safe contiguous point and the remaining (newer) mail is picked up
+            // on the next run — no message is ever skipped.
             for (messageId in messageIds.asReversed()) {
+                if (processed >= PER_RUN_LIMIT) {
+                    Log.i(TAG, "EmailIngestion: hit per-run cap ($PER_RUN_LIMIT); remaining mail drains next run.")
+                    break
+                }
                 val message = gmailService.getMessage(accessToken, messageId)
                 val internalDate = GmailMessageParser.internalDate(message) ?: continue
                 if (internalDate <= watermark) continue
@@ -83,8 +96,8 @@ class EmailIngestionWorker @AssistedInject constructor(
                         body = body,
                         timestamp = internalDate
                     )
-                    processed++
                 }
+                processed++
 
                 if (internalDate > newestSeen) {
                     newestSeen = internalDate
@@ -109,7 +122,9 @@ class EmailIngestionWorker @AssistedInject constructor(
         private const val WORK_NAME_PERIODIC = "email_ingestion_periodic"
         private const val WORK_NAME_ONE_SHOT = "email_ingestion_once"
         private const val REPEAT_INTERVAL_HOURS = 6L
-        private const val MAX_MESSAGES = 25
+        private const val PAGE_SIZE = 100          // Gmail messages.list page size
+        private const val MAX_PAGES = 25           // runaway guard (≤2500 ids/run)
+        private const val PER_RUN_LIMIT = 100      // full-message fetches per run
 
         /** Gmail label the user (or their inbox rules) applies to financial mail. */
         const val GMAIL_LABEL = "PennyWise"

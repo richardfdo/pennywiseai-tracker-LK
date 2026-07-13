@@ -113,8 +113,9 @@ class GenericTransactionParser(
                 maxOf(0, match.range.first - CONTEXT_WINDOW),
                 match.range.first
             )
-            if (BALANCE_CONTEXT.containsMatchIn(prefix)) continue
+            if (BALANCE_PREFIX.containsMatchIn(prefix)) continue
             if (PROTECTED_PREFIX.containsMatchIn(prefix)) continue
+            if (balanceLabelFollows(message, match.range.last)) continue
 
             val raw = match.groupValues[1]
             if (raw.length == 4 && '.' !in raw && ',' !in raw && raw.toInt() in 1900..2099) continue
@@ -153,16 +154,19 @@ class GenericTransactionParser(
         val candidates = buildList {
             CURRENCY_THEN_AMOUNT.findAll(message).forEach { match ->
                 val token = match.groupValues[1].ifEmpty { match.groupValues[2] }
-                add(Triple(match.range.first, token, match.groupValues[3]))
+                add(Triple(match.range, token, match.groupValues[3]))
             }
             AMOUNT_THEN_CURRENCY.findAll(message).forEach { match ->
-                add(Triple(match.range.first, match.groupValues[2], match.groupValues[1]))
+                add(Triple(match.range, match.groupValues[2], match.groupValues[1]))
             }
-        }.sortedBy { it.first }
+        }.sortedBy { it.first.first }
 
-        for ((start, token, amountText) in candidates) {
-            val prefix = message.substring(maxOf(0, start - CONTEXT_WINDOW), start)
-            if (BALANCE_CONTEXT.containsMatchIn(prefix)) continue
+        for ((range, token, amountText) in candidates) {
+            val prefix = message.substring(maxOf(0, range.first - CONTEXT_WINDOW), range.first)
+            // Skip amounts whose balance/limit label sits BEFORE ("Avl Bal LKR 78,450")
+            // or AFTER ("Rs.50,000 is your available credit limit") the number.
+            if (BALANCE_PREFIX.containsMatchIn(prefix)) continue
+            if (balanceLabelFollows(message, range.last)) continue
             val amount = amountText.replace(",", "").toBigDecimalOrNull() ?: continue
             if (amount <= BigDecimal.ZERO) continue
             return normalizeCurrency(token) to amount
@@ -170,10 +174,26 @@ class GenericTransactionParser(
         return null
     }
 
+    /**
+     * True if a balance/limit label immediately follows the amount ending at
+     * [endIndex], before any other digit — e.g. "50,000 is your credit limit".
+     * The digit boundary keeps a later separate balance clause
+     * ("spent 2,000 … Avl Bal 78,450") from disqualifying the real amount.
+     */
+    private fun balanceLabelFollows(message: String, endIndex: Int): Boolean {
+        val after = message.substring(
+            minOf(message.length, endIndex + 1),
+            minOf(message.length, endIndex + 1 + CONTEXT_WINDOW)
+        )
+        val untilNextDigit = after.takeWhile { !it.isDigit() }
+        return BALANCE_LABEL.containsMatchIn(untilNextDigit)
+    }
+
     private fun normalizeCurrency(token: String): String = when (token.uppercase()) {
-        "RS", "₨" -> ambiguousCurrencyDefault
+        // "$" is locale-ambiguous (USD/AUD/CAD/SGD/NZD/HKD/…). Like "Rs" it
+        // resolves to the user's base currency rather than being guessed as USD.
+        "RS", "₨", "$" -> ambiguousCurrencyDefault
         "₹" -> "INR"
-        "$" -> "USD"
         "€" -> "EUR"
         "£" -> "GBP"
         else -> token.uppercase()
@@ -212,8 +232,19 @@ class GenericTransactionParser(
             RegexOption.IGNORE_CASE
         )
 
-        private val BALANCE_CONTEXT = Regex(
-            """\b(?:bal(?:ance)?|avl|available|limit|lmt)\b[^0-9]{0,20}$""",
+        // Balance/limit label immediately BEFORE the number. `avl(?:\s*bal)?`
+        // also matches the glued "AvlBal" form. The gap excludes '.' so the
+        // label must belong to THIS clause — a previous sentence's
+        // "…credit limit. Rs.2,000" does not disqualify the real amount.
+        private val BALANCE_PREFIX = Regex(
+            """\b(?:bal(?:ance)?|avl(?:\s*bal)?|available|credit\s+limit|limit|lmt)\b[^0-9.]{0,20}$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        // Same label vocabulary, matched anywhere in a short window (used for the
+        // AFTER-the-number check in balanceLabelFollows).
+        private val BALANCE_LABEL = Regex(
+            """\b(?:bal(?:ance)?|avl(?:\s*bal)?|available|credit\s+limit|limit|lmt)\b""",
             RegexOption.IGNORE_CASE
         )
 

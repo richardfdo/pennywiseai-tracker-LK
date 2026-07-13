@@ -88,11 +88,13 @@
              (AppAuth / Chrome Custom Tabs, gmail.readonly scope only). The
              redirect itself is caught by AppAuth's RedirectUriReceiverActivity
              via the appAuthRedirectScheme manifest placeholder. -->
+        <!-- No android:noHistory here: this activity uses startActivityForResult
+             (AppAuth Custom Tab) and must survive being covered so the OAuth
+             result is delivered to its callback. It finishes itself explicitly. -->
         <activity
             android:name=".ingestion.GmailConnectActivity"
             android:exported="false"
             android:excludeFromRecents="true"
-            android:noHistory="true"
             android:theme="@style/Theme.PennyWise.Transparent" />
 
         <!-- Disable default WorkManager initialization -->

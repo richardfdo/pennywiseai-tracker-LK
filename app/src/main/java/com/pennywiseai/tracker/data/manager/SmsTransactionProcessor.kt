@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.pennywiseai.parser.core.ParseConfidence
 import com.pennywiseai.parser.core.ParsedTransaction
+import com.pennywiseai.parser.core.SmsPrivacyFilter
 import com.pennywiseai.parser.core.bank.BankParserFactory
 import com.pennywiseai.parser.core.bank.GenericTransactionParser
 import com.pennywiseai.tracker.data.database.entity.AccountBalanceEntity
@@ -179,11 +180,16 @@ class SmsTransactionProcessor @Inject constructor(
 
     /** Stores a financial-looking but unparseable SMS in the review queue. */
     suspend fun storeForReview(sender: String, body: String, timestamp: Long): ProcessingResult {
-        if (!unrecognizedSmsRepository.exists(sender, body)) {
+        // Redact stray 4-8 digit codes so a live OTP/PIN never lands in the
+        // review table in plaintext (this sink is not covered by the
+        // transaction-path redaction). Dedupe on the redacted body so the
+        // stored value and the existence check stay consistent.
+        val safeBody = SmsPrivacyFilter.redact(body)
+        if (!unrecognizedSmsRepository.exists(sender, safeBody)) {
             unrecognizedSmsRepository.insert(
                 UnrecognizedSmsEntity(
                     sender = sender,
-                    smsBody = body,
+                    smsBody = safeBody,
                     receivedAt = LocalDateTime.ofInstant(
                         Instant.ofEpochMilli(timestamp),
                         ZoneId.systemDefault()

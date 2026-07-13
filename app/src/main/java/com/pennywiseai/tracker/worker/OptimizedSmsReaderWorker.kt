@@ -665,14 +665,15 @@ class OptimizedSmsReaderWorker @AssistedInject constructor(
     // ─── Unrecognized SMS batch ────────────────────────────────────────────────
 
     private suspend fun flushUnrecognizedBatch(batch: ArrayList<SmsMessage>) {
-        // This table stores raw bodies for user review — OTP/verification
-        // messages must never reach it.
+        // This table stores bodies for user review. Drop obvious OTP messages
+        // outright, and redact any stray 4-8 digit codes (delivery PINs,
+        // collection codes) that shouldDrop misses so no live secret is stored.
         val entities = batch
             .filterNot { SmsPrivacyFilter.shouldDrop(it.body) }
             .map { sms ->
                 UnrecognizedSmsEntity(
                     sender     = sms.sender,
-                    smsBody    = sms.body,
+                    smsBody    = SmsPrivacyFilter.redact(sms.body),
                     receivedAt = sms.timestamp.toLocalDateTime()
                 )
             }

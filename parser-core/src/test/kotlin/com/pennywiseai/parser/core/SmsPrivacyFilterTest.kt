@@ -26,6 +26,23 @@ class SmsPrivacyFilterTest {
     }
 
     @Test
+    fun `drops colon-form code and 'is the code' phrasings`() {
+        assertTrue(SmsPrivacyFilter.shouldDrop("Your code: 483920. Valid for 5 minutes."))
+        assertTrue(SmsPrivacyFilter.shouldDrop("483920 is the code to complete your registration."))
+        assertTrue(SmsPrivacyFilter.shouldDrop("Login code: 55231"))
+    }
+
+    @Test
+    fun `redact masks a non-OTP-phrased collection PIN but keeps amounts`() {
+        // "Collection code 4821" isn't caught by shouldDrop, so redact() is the
+        // backstop before this body reaches the review table.
+        val redacted = SmsPrivacyFilter.redact("Payment of Rs. 2,500 done. Collection code 4821.")
+        assertTrue(redacted.contains("2,500"))
+        assertFalse(redacted.contains("4821"))
+        assertTrue(redacted.contains(SmsPrivacyFilter.REDACTED))
+    }
+
+    @Test
     fun `drops one-time password message`() {
         assertTrue(
             SmsPrivacyFilter.shouldDrop(
