@@ -24,8 +24,12 @@ android {
         versionName = "2.17.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        
-        // Load RSA public key from local.properties
+
+        // AppAuth (Gmail OAuth) redirect scheme — must equal the applicationId
+        // so the library's RedirectUriReceiverActivity catches the redirect.
+        manifestPlaceholders["appAuthRedirectScheme"] = "com.pennywiseai.tracker"
+
+        // Load RSA public key + Gmail OAuth client id from local.properties
         val localPropertiesFile = rootProject.file("local.properties")
         if (localPropertiesFile.exists()) {
             val localProperties = Properties()
@@ -33,9 +37,13 @@ android {
 
             val rsaPublicKey = localProperties.getProperty("RSA_PUBLIC_KEY", "")
             buildConfigField("String", "RSA_PUBLIC_KEY", "\"$rsaPublicKey\"")
+
+            val gmailOauthClientId = localProperties.getProperty("GMAIL_OAUTH_CLIENT_ID", "")
+            buildConfigField("String", "GMAIL_OAUTH_CLIENT_ID", "\"$gmailOauthClientId\"")
         } else {
-            // Fallback empty key for CI/CD builds
+            // Fallback empty values for CI/CD builds
             buildConfigField("String", "RSA_PUBLIC_KEY", "\"\"")
+            buildConfigField("String", "GMAIL_OAUTH_CLIENT_ID", "\"\"")
         }
     }
 
@@ -233,6 +241,9 @@ dependencies {
     implementation(libs.ktor.client.android)
     implementation(libs.ktor.client.content.negotiation)
     implementation(libs.ktor.serialization.kotlinx.json)
+
+    // Gmail OAuth via Chrome Custom Tabs (no Play Services — F-Droid friendly)
+    implementation(libs.appauth)
     
     // Gson for backup/restore
     implementation(libs.gson)

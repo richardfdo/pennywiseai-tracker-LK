@@ -84,6 +84,17 @@
             </intent-filter>
         </activity>
 
+        <!-- Vector B setup: OAuth consent trampoline for connecting Gmail
+             (AppAuth / Chrome Custom Tabs, gmail.readonly scope only). The
+             redirect itself is caught by AppAuth's RedirectUriReceiverActivity
+             via the appAuthRedirectScheme manifest placeholder. -->
+        <activity
+            android:name=".ingestion.GmailConnectActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@style/Theme.PennyWise.Transparent" />
+
         <!-- Disable default WorkManager initialization -->
         <provider
             android:name="androidx.startup.InitializationProvider"

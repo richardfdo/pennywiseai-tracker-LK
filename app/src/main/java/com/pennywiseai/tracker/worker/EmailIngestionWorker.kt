@@ -6,85 +6,116 @@ import androidx.hilt.work.HiltWorker
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.pennywiseai.tracker.data.email.GmailAuthManager
+import com.pennywiseai.tracker.data.email.GmailAuthException
+import com.pennywiseai.tracker.data.email.GmailMessageParser
+import com.pennywiseai.tracker.data.email.GmailService
+import com.pennywiseai.tracker.data.email.GmailTokenStore
 import com.pennywiseai.tracker.data.manager.SmsTransactionProcessor
-import com.pennywiseai.tracker.data.preferences.UserPreferencesRepository
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import java.util.concurrent.TimeUnit
 
 /**
- * Vector B of the dual-vector ingestion pipeline: a background email poller.
+ * Vector B of the dual-vector ingestion pipeline: a background Gmail poller.
  *
- * Runs periodically on unmetered Wi-Fi. When it eventually has Gmail access it
- * will pull financial messages and route each body through the unified
- * [SmsTransactionProcessor.processAndSaveTransaction], so `SmsPrivacyFilter` and
- * `ParseConfidence` routing apply exactly as they do for SMS.
+ * Runs periodically on unmetered Wi-Fi and pulls messages the user has
+ * explicitly labeled for PennyWise (the [GMAIL_LABEL] label — applied manually
+ * or by the user's own Gmail filters/inbox rules). Each message body is routed
+ * through the unified [SmsTransactionProcessor.processAndSaveTransaction], so
+ * `SmsPrivacyFilter` (OTP drop / redaction) and `ParseConfidence` routing
+ * (HIGH → save, LOW/financial-looking → review queue) apply exactly as they do
+ * for SMS. The sender fed to the pipeline is derived from the From header via
+ * [senderFromEmail] and is always '@'-free, as the generic parser requires.
  *
- * OAuth2 / Gmail API access is STUBBED in this phase — no account integration
- * exists yet and no new dependencies are introduced. Until a Gmail credential
- * is stored, [doWork] no-ops (returns success immediately). The real polling
- * flow is sketched in comments below the early return.
+ * Auth is OAuth2 via [GmailAuthManager] (AppAuth / Chrome Custom Tabs),
+ * strictly scoped to gmail.readonly. Until a Gmail account is connected —
+ * [GmailConnectActivity] — every run is a cheap no-op.
  */
 @HiltWorker
 class EmailIngestionWorker @AssistedInject constructor(
     @Assisted appContext: Context,
     @Assisted workerParams: WorkerParameters,
     private val processor: SmsTransactionProcessor,
-    private val userPreferencesRepository: UserPreferencesRepository
+    private val gmailAuthManager: GmailAuthManager,
+    private val gmailService: GmailService,
+    private val gmailTokenStore: GmailTokenStore
 ) : CoroutineWorker(appContext, workerParams) {
 
     override suspend fun doWork(): Result {
-        // ── OAuth gate (STUB) ────────────────────────────────────────────────
-        // No Gmail account can be connected yet, so there is never a stored
-        // token. Bail out cheaply until the connect-account feature lands; the
-        // periodic schedule stays registered (KEEP) so it starts working with
-        // zero re-wiring once a credential exists.
-        val hasGmailCredential = false // TODO(email): read stored OAuth token
-        if (!hasGmailCredential) {
-            Log.i(TAG, "EmailIngestion: no Gmail credential connected — skipping.")
+        if (!gmailAuthManager.isConnected()) {
+            Log.i(TAG, "EmailIngestion: no Gmail account connected — skipping.")
             return Result.success()
         }
 
-        // ── Real polling flow (to be implemented when OAuth lands) ──────────
-        // 1. Acquire/refresh an OAuth2 access token for the connected account.
-        // 2. Query the Gmail API for candidate threads, e.g.
-        //      newer_than:1d (from:{bank/merchant domains} OR subject:{keywords})
-        //    FINANCIAL_KEYWORDS / FINANCIAL_SENDER_DOMAINS below seed that query.
-        // 3. For each message: extract the plain-text body (and/or PDF
-        //    attachments via PdfTextExtractor), then:
-        //       val sender = senderFromEmail(fromHeader)   // '@'-free, see below
-        //       processor.processAndSaveTransaction(sender, body, epochMillis)
-        //    The processor applies the privacy filter + confidence routing, so
-        //    OTP/verification mails are dropped and low-confidence parses go to
-        //    the review queue automatically.
-        // 4. Persist a high-water mark (historyId / last message id) so each run
-        //    only fetches new mail. Ambiguous-amount currency is resolved inside
-        //    the processor via userPreferencesRepository.baseCurrency.
-        //
-        // `processor` and `userPreferencesRepository` are injected now so the
-        // real implementation needs no constructor change.
+        val accessToken = gmailAuthManager.validAccessToken()
+        if (accessToken == null) {
+            // Either the grant was revoked (tokens now cleared → future runs
+            // no-op) or the refresh hit a transient failure — retry later.
+            Log.w(TAG, "EmailIngestion: no valid access token — will retry.")
+            return Result.retry()
+        }
 
-        return Result.success()
+        return try {
+            val watermark = gmailTokenStore.lastSyncInternalDate()
+            val messageIds = gmailService.listMessageIds(accessToken, GMAIL_QUERY, MAX_MESSAGES)
+            var newestSeen = watermark
+            var processed = 0
+
+            // Gmail lists newest-first; process oldest-first so the watermark
+            // only ever moves forward past fully-processed messages.
+            for (messageId in messageIds.asReversed()) {
+                val message = gmailService.getMessage(accessToken, messageId)
+                val internalDate = GmailMessageParser.internalDate(message) ?: continue
+                if (internalDate <= watermark) continue
+
+                val body = GmailMessageParser.extractPlainTextBody(message)
+                val from = GmailMessageParser.headerValue(message, "From")
+                if (!body.isNullOrBlank() && !from.isNullOrBlank()) {
+                    processor.processAndSaveTransaction(
+                        sender = senderFromEmail(from),
+                        body = body,
+                        timestamp = internalDate
+                    )
+                    processed++
+                }
+
+                if (internalDate > newestSeen) {
+                    newestSeen = internalDate
+                    gmailTokenStore.setLastSyncInternalDate(newestSeen)
+                }
+            }
+
+            Log.i(TAG, "EmailIngestion: processed $processed of ${messageIds.size} labeled messages.")
+            Result.success()
+        } catch (e: GmailAuthException) {
+            // Token went stale mid-run; the next attempt refreshes it.
+            Log.w(TAG, "EmailIngestion: access token rejected — retrying.")
+            Result.retry()
+        } catch (e: Exception) {
+            Log.w(TAG, "EmailIngestion failed: ${e.message}")
+            Result.retry()
+        }
     }
 
     companion object {
         private const val TAG = "EmailIngestionWorker"
         private const val WORK_NAME_PERIODIC = "email_ingestion_periodic"
+        private const val WORK_NAME_ONE_SHOT = "email_ingestion_once"
         private const val REPEAT_INTERVAL_HOURS = 6L
+        private const val MAX_MESSAGES = 25
 
-        /** Seeds for the future Gmail query (kept here so the stub documents intent). */
-        val FINANCIAL_KEYWORDS = listOf(
-            "receipt", "invoice", "payment", "transaction", "debited",
-            "credited", "statement", "bill", "order confirmation"
-        )
-        val FINANCIAL_SENDER_DOMAINS = listOf(
-            "hdfcbank.net", "icicibank.com", "sbi.co.in", "axisbank.com",
-            "combank.lk", "hnb.lk", "boc.lk", "sampath.lk"
-        )
+        /** Gmail label the user (or their inbox rules) applies to financial mail. */
+        const val GMAIL_LABEL = "PennyWise"
+
+        /** Only explicitly-labeled threads are ever read. */
+        private const val GMAIL_QUERY = "label:$GMAIL_LABEL"
 
         /**
          * Schedules the periodic poll on unmetered Wi-Fi only. Idempotent
@@ -103,6 +134,18 @@ class EmailIngestionWorker @AssistedInject constructor(
                     ExistingPeriodicWorkPolicy.KEEP,
                     request
                 )
+        }
+
+        /** Immediate run right after the account is connected. */
+        fun enqueueOneShot(context: Context) {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build()
+            val request = OneTimeWorkRequestBuilder<EmailIngestionWorker>()
+                .setConstraints(constraints)
+                .build()
+            WorkManager.getInstance(context)
+                .enqueueUniqueWork(WORK_NAME_ONE_SHOT, ExistingWorkPolicy.REPLACE, request)
         }
 
         /** For a future Settings toggle that disconnects email ingestion. */
