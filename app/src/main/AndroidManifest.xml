@@ -63,6 +63,27 @@
             android:noHistory="true"
             android:theme="@style/Theme.PennyWise.Transparent" />
 
+        <!-- Vector A share target (Phase 3): receive shared text/PDF and route
+             it through the unified transaction pipeline. Transparent + noHistory
+             so it acts as a trampoline and never appears in Recents. -->
+        <activity
+            android:name=".ingestion.IngestionActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@style/Theme.PennyWise.Transparent">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/pdf" />
+            </intent-filter>
+        </activity>
+
         <!-- Disable default WorkManager initialization -->
         <provider
             android:name="androidx.startup.InitializationProvider"

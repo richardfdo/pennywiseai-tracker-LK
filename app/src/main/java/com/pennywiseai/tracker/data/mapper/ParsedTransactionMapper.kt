@@ -1,6 +1,7 @@
 package com.pennywiseai.tracker.data.mapper
 
 import com.pennywiseai.parser.core.ParsedTransaction
+import com.pennywiseai.parser.core.SmsPrivacyFilter
 import com.pennywiseai.tracker.core.Constants
 import com.pennywiseai.tracker.data.database.entity.TransactionEntity
 import com.pennywiseai.tracker.data.database.entity.TransactionType
@@ -8,6 +9,23 @@ import com.pennywiseai.shared.domain.mapping.SharedCategoryMapping
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
+
+/**
+ * Returns a copy whose smsBody has potential OTP-like digit tokens masked.
+ *
+ * The transaction hash is pinned from the ORIGINAL body before redaction:
+ * the hash is derived from md5(smsBody), so hashing the redacted body would
+ * produce different hashes than rows saved before redaction existed and
+ * duplicate every transaction on re-scan.
+ */
+fun ParsedTransaction.withRedactedSmsBody(): ParsedTransaction {
+    val redacted = SmsPrivacyFilter.redact(smsBody)
+    if (redacted == smsBody) return this
+    return copy(
+        transactionHash = transactionHash?.takeIf { it.isNotBlank() } ?: generateTransactionId(),
+        smsBody = redacted
+    )
+}
 
 /**
  * Maps ParsedTransaction from parser-core to TransactionEntity

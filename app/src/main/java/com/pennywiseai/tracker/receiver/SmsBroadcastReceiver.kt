@@ -105,31 +105,27 @@ class SmsBroadcastReceiver : BroadcastReceiver() {
 
                     // Show notification if app is not in foreground
                     if (!isAppInForeground(context)) {
-                        // Get transaction details for notification
-                        // Content-aware dispatch (same as processAndSaveTransaction) so
-                        // shared-sender banks (M-Pesa KE/TZ/MZ) re-parse with the right parser.
-                        val parsedTransaction = com.pennywiseai.parser.core.bank.BankParserFactory
-                            .parse(body, sender, timestamp)
+                        // Get entry point to access repository
+                        val entryPoint = EntryPointAccessors.fromApplication(
+                            context.applicationContext,
+                            SmsBroadcastReceiverEntryPoint::class.java
+                        )
+                        val repository = entryPoint.transactionRepository()
 
-                        if (parsedTransaction != null) {
-                            // Get entry point to access repository
-                            val entryPoint = EntryPointAccessors.fromApplication(
-                                context.applicationContext,
-                                SmsBroadcastReceiverEntryPoint::class.java
-                            )
-                            val repository = entryPoint.transactionRepository()
+                        // The saved row already carries everything the notification
+                        // needs — no re-parse, so transactions saved via the generic
+                        // fallback parser also get a notification.
+                        val savedTransaction = repository.getTransactionById(result.transactionId)
 
-                            // Fetch the saved transaction to get its category
-                            val savedTransaction = repository.getTransactionById(result.transactionId)
-
+                        if (savedTransaction != null) {
                             showTransactionNotification(
                                 context = context,
                                 transactionId = result.transactionId,
-                                amount = parsedTransaction.amount.toString(),
-                                merchant = parsedTransaction.merchant ?: "Unknown",
-                                type = parsedTransaction.type.name,
-                                bankName = parsedTransaction.bankName ?: "Bank",
-                                category = savedTransaction?.category ?: "Others",
+                                amount = savedTransaction.amount.toString(),
+                                merchant = savedTransaction.merchantName,
+                                type = savedTransaction.transactionType.name,
+                                bankName = savedTransaction.bankName ?: "Bank",
+                                category = savedTransaction.category,
                                 repository = repository
                             )
                         }

@@ -2,22 +2,30 @@ package com.pennywiseai.tracker.data.manager
 
 import android.content.Context
 import android.util.Log
+import com.pennywiseai.parser.core.ParseConfidence
 import com.pennywiseai.parser.core.ParsedTransaction
 import com.pennywiseai.parser.core.bank.BankParserFactory
+import com.pennywiseai.parser.core.bank.GenericTransactionParser
 import com.pennywiseai.tracker.data.database.entity.AccountBalanceEntity
 import com.pennywiseai.tracker.data.database.entity.ProfileEntity
 import com.pennywiseai.tracker.data.database.entity.CardType
 import com.pennywiseai.tracker.data.database.entity.TransactionEntity
 import com.pennywiseai.tracker.data.database.entity.TransactionType
+import com.pennywiseai.tracker.data.database.entity.UnrecognizedSmsEntity
 import com.pennywiseai.tracker.data.mapper.toEntity
 import com.pennywiseai.tracker.data.mapper.toEntityType
+import com.pennywiseai.tracker.data.mapper.withRedactedSmsBody
+import com.pennywiseai.tracker.data.preferences.UserPreferencesRepository
 import com.pennywiseai.tracker.data.repository.AccountBalanceRepository
 import com.pennywiseai.tracker.data.repository.CardRepository
 import com.pennywiseai.tracker.data.repository.MerchantMappingRepository
 import com.pennywiseai.tracker.data.repository.SubscriptionRepository
 import com.pennywiseai.tracker.data.repository.TransactionRepository
+import com.pennywiseai.tracker.data.repository.UnrecognizedSmsRepository
+import com.pennywiseai.tracker.domain.model.rule.TransactionRule
 import com.pennywiseai.tracker.domain.repository.RuleRepository
 import com.pennywiseai.tracker.domain.service.RuleEngine
+import kotlinx.coroutines.flow.first
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDateTime
@@ -39,7 +47,9 @@ class SmsTransactionProcessor @Inject constructor(
     private val merchantMappingRepository: MerchantMappingRepository,
     private val subscriptionRepository: SubscriptionRepository,
     private val ruleRepository: RuleRepository,
-    private val ruleEngine: RuleEngine
+    private val ruleEngine: RuleEngine,
+    private val userPreferencesRepository: UserPreferencesRepository,
+    private val unrecognizedSmsRepository: UnrecognizedSmsRepository
 ) {
     companion object {
         private const val TAG = "SmsTransactionProcessor"
@@ -51,7 +61,33 @@ class SmsTransactionProcessor @Inject constructor(
     data class ProcessingResult(
         val success: Boolean,
         val transactionId: Long? = null,
-        val reason: String? = null
+        val reason: String? = null,
+        val outcome: Outcome = Outcome.OTHER
+    )
+
+    /** Machine-readable outcome so callers (e.g. the scan worker) can keep stats. */
+    enum class Outcome {
+        SAVED,
+        UPDATED_DUPLICATE,
+        SKIPPED_DUPLICATE,
+        SKIPPED_EXISTING,
+        BLOCKED,
+        STORED_FOR_REVIEW,
+        NOT_PARSED,
+        NO_PARSER,
+        ERROR,
+        OTHER
+    }
+
+    /**
+     * Preloaded lookups for bulk scans. The historical-scan worker loads these
+     * once and passes them in so a 10k-message scan doesn't pay one merchant
+     * mapping + one rule query per message. Real-time callers pass null and
+     * the repositories are queried directly.
+     */
+    data class ScanCaches(
+        val merchantCategories: Map<String, String>,
+        val rulesByType: Map<TransactionType, List<TransactionRule>>
     )
 
     /**
@@ -73,13 +109,17 @@ class SmsTransactionProcessor @Inject constructor(
             // that handles this sender and use the first whose content parses.
             val parsers = BankParserFactory.getParsers(sender)
             if (parsers.isEmpty()) {
-                return ProcessingResult(false, reason = "No parser found for sender: $sender")
+                return processWithGenericParser(sender, body, timestamp)
             }
 
             // Parse the SMS
             val parsedTransaction = parsers.firstNotNullOfOrNull { it.parse(body, sender, timestamp) }
             if (parsedTransaction == null) {
-                return ProcessingResult(false, reason = "Could not parse transaction from SMS")
+                return ProcessingResult(
+                    false,
+                    reason = "Could not parse transaction from SMS",
+                    outcome = Outcome.NOT_PARSED
+                )
             }
 
             Log.d(TAG, "Parsed transaction: ${parsedTransaction.amount} from ${parsedTransaction.bankName}")
@@ -88,40 +128,141 @@ class SmsTransactionProcessor @Inject constructor(
             return saveParsedTransaction(parsedTransaction, body)
         } catch (e: Exception) {
             Log.e(TAG, "Error processing SMS", e)
-            return ProcessingResult(false, reason = e.message)
+            return ProcessingResult(false, reason = e.message, outcome = Outcome.ERROR)
         }
     }
 
     /**
+     * Fallback for senders no registered parser handles. A HIGH-confidence
+     * generic parse (explicit currency marker) is saved like any other
+     * transaction; a LOW-confidence parse (assumed currency) or a
+     * financial-looking message with no extractable amount is stored in the
+     * unrecognized-SMS review queue, so unsupported banks surface for manual
+     * review instead of vanishing — and guessed currencies never pollute the
+     * transactions table.
+     */
+    private suspend fun processWithGenericParser(
+        sender: String,
+        body: String,
+        timestamp: Long
+    ): ProcessingResult {
+        val generic = GenericTransactionParser(
+            ambiguousCurrencyDefault = userPreferencesRepository.baseCurrency.first()
+        )
+        if (!generic.canHandle(sender)) {
+            return ProcessingResult(
+                false,
+                reason = "No parser found for sender: $sender",
+                outcome = Outcome.NO_PARSER
+            )
+        }
+
+        val parsed = generic.parse(body, sender, timestamp)
+        if (parsed != null && parsed.confidence == ParseConfidence.HIGH) {
+            Log.d(TAG, "Generic parser handled message from unknown sender: $sender")
+            return saveParsedTransaction(parsed, body)
+        }
+
+        // LOW confidence (currency assumed) or verb-with-no-amount: review queue.
+        // looksFinancial()/parse() already exclude OTP/verification bodies via
+        // SmsPrivacyFilter, so nothing secret reaches the review table.
+        if (parsed != null || generic.looksFinancial(body)) {
+            return storeForReview(sender, body, timestamp)
+        }
+
+        return ProcessingResult(
+            false,
+            reason = "No parser found for sender: $sender",
+            outcome = Outcome.NO_PARSER
+        )
+    }
+
+    /** Stores a financial-looking but unparseable SMS in the review queue. */
+    suspend fun storeForReview(sender: String, body: String, timestamp: Long): ProcessingResult {
+        if (!unrecognizedSmsRepository.exists(sender, body)) {
+            unrecognizedSmsRepository.insert(
+                UnrecognizedSmsEntity(
+                    sender = sender,
+                    smsBody = body,
+                    receivedAt = LocalDateTime.ofInstant(
+                        Instant.ofEpochMilli(timestamp),
+                        ZoneId.systemDefault()
+                    )
+                )
+            )
+        }
+        return ProcessingResult(
+            false,
+            reason = "Stored unparsed financial SMS for review",
+            outcome = Outcome.STORED_FOR_REVIEW
+        )
+    }
+
+    /**
      * Saves a parsed transaction to the database with all necessary processing:
-     * - Duplicate detection
+     * - Duplicate detection (hash + potential-duplicate replacement)
      * - Merchant mapping
      * - Rule application
      * - Subscription matching
      * - Balance updates
+     *
+     * This is THE single persistence path for parsed SMS transactions — both
+     * the real-time receiver and the historical-scan worker route through it.
+     *
+     * @param caches preloaded merchant/rule lookups for bulk scans (null →
+     *        query repositories per call)
+     * @param enqueueWidgetUpdate false during bulk scans, which refresh the
+     *        widget once at the end instead of per transaction
      */
     suspend fun saveParsedTransaction(
         parsedTransaction: ParsedTransaction,
-        smsBody: String
+        smsBody: String,
+        caches: ScanCaches? = null,
+        enqueueWidgetUpdate: Boolean = true
     ): ProcessingResult {
         return try {
-            // Convert to entity
-            val entity = parsedTransaction.toEntity()
+            // Defensive: LOW-confidence parses carry an assumed currency and
+            // must never be inserted (Hard Constraint: money is currency-tagged).
+            if (parsedTransaction.confidence == ParseConfidence.LOW) {
+                return storeForReview(
+                    parsedTransaction.sender,
+                    smsBody,
+                    parsedTransaction.timestamp
+                )
+            }
+
+            // Redact OTP-like digit tokens from the body before anything is
+            // persisted (transactions.sms_body, account_balance.sms_source).
+            val sanitized = parsedTransaction.withRedactedSmsBody()
+            val entity = sanitized.toEntity()
 
             // Check if this transaction was previously deleted by the user
             val existingTransaction = transactionRepository.getTransactionByHash(entity.transactionHash)
             if (existingTransaction != null) {
                 if (existingTransaction.isDeleted) {
                     Log.d(TAG, "Skipping previously deleted transaction with hash: ${entity.transactionHash}")
-                    return ProcessingResult(false, reason = "Transaction was previously deleted")
+                    return ProcessingResult(
+                        false,
+                        reason = "Transaction was previously deleted",
+                        outcome = Outcome.SKIPPED_EXISTING
+                    )
                 }
                 // Transaction already exists and not deleted - normal deduplication
                 Log.d(TAG, "Transaction already exists: ${entity.transactionHash}")
-                return ProcessingResult(false, reason = "Duplicate transaction")
+                return ProcessingResult(
+                    false,
+                    reason = "Duplicate transaction",
+                    outcome = Outcome.SKIPPED_EXISTING
+                )
             }
 
-            // Check for custom merchant mapping
-            val customCategory = merchantMappingRepository.getCategoryForMerchant(entity.merchantName)
+            // Check for custom merchant mapping. The caches hold ALL mappings,
+            // so a cache miss means "no mapping" — never fall through to the DB.
+            val customCategory = if (caches != null) {
+                caches.merchantCategories[entity.merchantName]
+            } else {
+                merchantMappingRepository.getCategoryForMerchant(entity.merchantName)
+            }
             val entityWithMapping = if (customCategory != null) {
                 Log.d(TAG, "Found custom category mapping: ${entity.merchantName} -> $customCategory")
                 entity.copy(category = customCategory)
@@ -130,7 +271,11 @@ class SmsTransactionProcessor @Inject constructor(
             }
 
             // Apply rule engine to the transaction
-            val activeRules = ruleRepository.getActiveRulesByType(entityWithMapping.transactionType)
+            val activeRules = if (caches != null) {
+                caches.rulesByType[entityWithMapping.transactionType] ?: emptyList()
+            } else {
+                ruleRepository.getActiveRulesByType(entityWithMapping.transactionType)
+            }
 
             // Check if this transaction should be blocked
             val blockingRule = ruleEngine.shouldBlockTransaction(
@@ -141,7 +286,11 @@ class SmsTransactionProcessor @Inject constructor(
 
             if (blockingRule != null) {
                 Log.d(TAG, "Transaction blocked by rule: ${blockingRule.name}")
-                return ProcessingResult(false, reason = "Blocked by rule: ${blockingRule.name}")
+                return ProcessingResult(
+                    false,
+                    reason = "Blocked by rule: ${blockingRule.name}",
+                    outcome = Outcome.BLOCKED
+                )
             }
 
             val (entityWithRules, ruleApplications) = ruleEngine.evaluateRules(
@@ -171,30 +320,76 @@ class SmsTransactionProcessor @Inject constructor(
                 entityWithRules
             }
 
+            // Potential-duplicate handling (e.g. bank SMS + GPay notification
+            // for the same payment): replace when the incoming row is richer,
+            // otherwise skip.
+            val duplicate = transactionRepository.findPotentialDuplicates(finalEntity).firstOrNull()
+            if (duplicate != null) {
+                if (TransactionDeduplication.shouldReplaceWithIncoming(duplicate, finalEntity)) {
+                    val replacement = finalEntity.copy(
+                        id = duplicate.id,
+                        transactionHash = duplicate.transactionHash,
+                        isRecurring = duplicate.isRecurring || finalEntity.isRecurring,
+                        createdAt = duplicate.createdAt
+                    )
+                    transactionRepository.updateTransaction(replacement)
+                    accountBalanceRepository.deleteBalancesForTransaction(duplicate.id)
+                    ruleRepository.deleteRuleApplicationsForTransaction(duplicate.id.toString())
+                    saveRuleApplications(duplicate.id, ruleApplications)
+                    processBalanceUpdate(sanitized, replacement, duplicate.id)
+                    if (enqueueWidgetUpdate) {
+                        com.pennywiseai.tracker.widget.RecentTransactionsWidgetUpdateWorker.enqueueOneShot(appContext)
+                    }
+                    return ProcessingResult(
+                        true,
+                        transactionId = duplicate.id,
+                        outcome = Outcome.UPDATED_DUPLICATE
+                    )
+                }
+                return ProcessingResult(
+                    false,
+                    reason = "Potential duplicate of transaction ${duplicate.id}",
+                    outcome = Outcome.SKIPPED_DUPLICATE
+                )
+            }
+
             val rowId = transactionRepository.insertTransaction(finalEntity)
             if (rowId != -1L) {
                 Log.d(TAG, "Saved new transaction with ID: $rowId${if (finalEntity.isRecurring) " (Recurring)" else ""}")
 
-                // Save rule applications if any rules were applied
-                if (ruleApplications.isNotEmpty()) {
-                    ruleRepository.saveRuleApplications(ruleApplications)
-                }
+                saveRuleApplications(rowId, ruleApplications)
 
                 // Process balance updates
-                processBalanceUpdate(parsedTransaction, finalEntity, rowId)
+                processBalanceUpdate(sanitized, finalEntity, rowId)
 
-                // Trigger widget refresh for recent transactions
-                com.pennywiseai.tracker.widget.RecentTransactionsWidgetUpdateWorker.enqueueOneShot(appContext)
+                if (enqueueWidgetUpdate) {
+                    com.pennywiseai.tracker.widget.RecentTransactionsWidgetUpdateWorker.enqueueOneShot(appContext)
+                }
 
-                return ProcessingResult(true, transactionId = rowId)
+                return ProcessingResult(true, transactionId = rowId, outcome = Outcome.SAVED)
             } else {
                 Log.d(TAG, "Transaction already exists (duplicate): ${entity.transactionHash}")
-                return ProcessingResult(false, reason = "Duplicate transaction")
+                return ProcessingResult(
+                    false,
+                    reason = "Duplicate transaction",
+                    outcome = Outcome.SKIPPED_EXISTING
+                )
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error saving transaction: ${e.message}")
-            return ProcessingResult(false, reason = e.message)
+            return ProcessingResult(false, reason = e.message, outcome = Outcome.ERROR)
         }
+    }
+
+    /** Persists rule applications tagged with the owning transaction id. */
+    private suspend fun saveRuleApplications(
+        transactionId: Long,
+        ruleApplications: List<com.pennywiseai.tracker.domain.model.rule.RuleApplication>
+    ) {
+        if (ruleApplications.isEmpty()) return
+        ruleRepository.saveRuleApplications(
+            ruleApplications.map { it.copy(transactionId = transactionId.toString()) }
+        )
     }
 
     private suspend fun processBalanceUpdate(

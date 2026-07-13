@@ -73,6 +73,10 @@ class PennyWiseApplication : Application(), Configuration.Provider {
                 CurrencyFormatter.numberFormatStyle = style
             }
         }
+
+        // Vector B (Phase 3): schedule the periodic email-ingestion poll. Idempotent
+        // (KEEP) and cheap — the worker no-ops until a Gmail account is connected.
+        com.pennywiseai.tracker.worker.EmailIngestionWorker.enqueuePeriodic(this)
     }
 
     /**
